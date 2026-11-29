@@ -1,0 +1,655 @@
+diff --git a/wcwidth/_clip.py b/wcwidth/_clip.py
+index 5f5f9ad..ad5c0f9 100644
+--- a/wcwidth/_clip.py
++++ b/wcwidth/_clip.py
+@@ -15,6 +15,8 @@ from .hyperlink import Hyperlink, HyperlinkParams
+ from .sgr_state import (_SGR_PATTERN,
+                         _SGR_STATE_DEFAULT,
+                         _SGRState,
++                        _sgr_state_apply,
++                        _parse_sgr_params,
+                         _sgr_state_update,
+                         _sgr_state_is_active,
+                         _sgr_state_to_sequence)
+@@ -45,7 +47,7 @@ else:
+ class _HyperlinkAction(enum.Enum):
+     """Outcome of processing an OSC 8 hyperlink unit."""
+ 
+-    NO_CLOSE = enum.auto()   # open sequence without matching close
++    NO_CLOSE = enum.auto()   # no matching close, or a close followed by text
+     EMPTY = enum.auto()       # hyperlink with no visible inner text
+     OUTSIDE = enum.auto()     # hyperlink entirely outside the clip window
+     VISIBLE = enum.auto()     # hyperlink overlaps the clip window
+@@ -115,6 +117,8 @@ def _process_hyperlink(
+     if (close_start, close_end) == (-1, -1):
+         return _HyperlinkResult(_HyperlinkAction.NO_CLOSE)
+     inner_text = text[match_end:close_start]
++    if not params.url and inner_text:
++        return _HyperlinkResult(_HyperlinkAction.NO_CLOSE)
+     inner_width = width(
+         inner_text, control_codes=control_codes,
+         tabsize=tabsize, ambiguous_width=ambiguous_width,
+@@ -161,23 +165,25 @@ def _process_hyperlink(
+ 
+ 
+ def _reconstruct_painter(
+-    cells: dict[int, tuple[str, int]],
+-    sequences: list[tuple[int, int, str]],
++    cells: dict[int, tuple[str, int, Optional[_SGRState]]],
++    sequences: list[tuple[int, int, str, Optional[tuple[int | tuple[int, ...], ...]]]],
+     start: int,
+     end: int,
+     fillchar: str,
+-) -> str:
++    *,
++    current_style: Optional[_SGRState],
++) -> tuple[str, Optional[_SGRState]]:
+     """
+     Reconstruct the output string from painter's algorithm state.
+ 
+     Walks columns left-to-right, interleaving escape sequences and cell content, filling gaps with
+-    *fillchar*.
++    *fillchar*. Restore each cell's style after reordering cells and sequences.
+     """
+-    # pylint: disable=too-many-locals
++    # pylint: disable=too-complex,too-many-locals,too-many-branches
+     # Group and sort sequences by column, preserving insertion order within each.
+-    seqs_by_col: dict[int, list[tuple[int, str]]] = {}
+-    for col_pos, order, seq_text in sequences:
+-        seqs_by_col.setdefault(col_pos, []).append((order, seq_text))
++    seqs_by_col: dict[int, list[tuple[int, str, Optional[tuple[int | tuple[int, ...], ...]]]]] = {}
++    for col_pos, order, seq_text, seq_params in sequences:
++        seqs_by_col.setdefault(col_pos, []).append((order, seq_text, seq_params))
+     for entries in seqs_by_col.values():
+         entries.sort()
+ 
+@@ -186,20 +192,38 @@ def _reconstruct_painter(
+     max_col = max(max_cell_col, max_seq_col)
+ 
+     parts: list[str] = []
++
++    def append_sequence(sequence: str,
++                        sgr_params: Optional[tuple[int | tuple[int, ...], ...]] = None) -> None:
++        """Emit text, applying pre-parsed SGR parameters or SGR tracking (if any)."""
++        nonlocal current_style
++        parts.append(sequence)
++        if sgr_params is not None and current_style is not None:
++            current_style = _sgr_state_apply(current_style, sgr_params)
++        elif current_style is not None and '\x1b' in sequence:
++            for match in _SGR_PATTERN.finditer(sequence):
++                current_style = _sgr_state_update(current_style, match.group())
++
+     walk_col = 0
+     col_limit = min(max_col, end)
+     while walk_col <= col_limit:
+         # Emit any sequences anchored at this column.
+-        for _, seq_text in seqs_by_col.get(walk_col, ()):
+-            parts.append(seq_text)
++        for _, seq_text, seq_params in seqs_by_col.get(walk_col, ()):
++            append_sequence(seq_text, seq_params)
+ 
+         if walk_col >= end:
+             walk_col += 1
+             continue
+ 
+         if walk_col in cells:
+-            cell_text, cell_w = cells[walk_col]
+-            parts.append(cell_text)
++            cell_text, cell_w, cell_style = cells[walk_col]
++            if (cell_style is not None and current_style is not None
++                    and current_style != cell_style):
++                if _sgr_state_is_active(current_style):
++                    parts.append('\x1b[0m')
++                parts.append(_sgr_state_to_sequence(cell_style))
++                current_style = cell_style
++            append_sequence(cell_text)
+             walk_col += cell_w or 1
+         else:
+             if start <= walk_col <= max_cell_col:
+@@ -209,10 +233,10 @@ def _reconstruct_painter(
+     # Emit sequences anchored beyond the visible region.
+     for c in sorted(seqs_by_col.keys()):
+         if c > col_limit:
+-            for _, seq_text in seqs_by_col[c]:
+-                parts.append(seq_text)
++            for _, seq_text, seq_params in seqs_by_col[c]:
++                append_sequence(seq_text, seq_params)
+ 
+-    return ''.join(parts)
++    return ''.join(parts), current_style
+ 
+ 
+ def _clip_simple(
+@@ -368,7 +392,7 @@ def _clip_simple(
+                         if propagate_sgr and captured_style is None:
+                             captured_style = current_style
+                     col += 1
+-            else:
++            elif start <= col < end:
+                 output.append('\t')
+             idx += 1
+             continue
+@@ -508,9 +532,11 @@ def _clip_painter(
+     # code length and complexity traded for performance, to allow this to be used as a "hot path"
+ 
+     strict = control_codes == 'strict'
+-    cells: dict[int, tuple[str, int]] = {}
++    # Each cell carries the immutable SGR style in effect when it was painted: SGR sequences move
++    # with columns during reconstruction, but a surviving cell must keep its own style.
++    cells: dict[int, tuple[str, int, Optional[_SGRState]]] = {}
+     hyperlink_cells: set[int] = set()
+-    sequences: list[tuple[int, int, str]] = []
++    sequences: list[tuple[int, int, str, Optional[tuple[int | tuple[int, ...], ...]]]] = []
+     seq_order = 0
+ 
+     col = 0
+@@ -523,29 +549,46 @@ def _clip_painter(
+     # When propagate_sgr is False, current_style (and therefore captured_style)
+     # remain None, and SGR sequences pass through as literal text.
+     captured_style: Optional[_SGRState] = None
+-    # end_style is the state after the last SGR sequence emitted *within* the
+-    # clip window; it decides the trailing reset.  None until such a sequence
+-    # is emitted, meaning captured_style is still in effect at the end.
+-    end_style: Optional[_SGRState] = None
+     current_style = _SGR_STATE_DEFAULT if propagate_sgr else None
++    # Next movement at or after the scan position, -1 when none is left.
++    next_movement: Optional[int] = None
++
++    def _queue(seq_col: int, seq_text: str,
++               sgr_params: Optional[tuple[int | tuple[int, ...], ...]] = None) -> None:
++        """
++        Queue a zero-width sequence, with parsed SGR parameters (if any).
++
++        Storing the parsed parameters lets reconstruction apply the same update without re-parsing
++        the sequence text later.
++        """
++        nonlocal seq_order
++        sequences.append((seq_col, seq_order, seq_text, sgr_params))
++        seq_order += 1
+ 
+     def _write_cells(s: str, w: int, write_col: int,
+                      is_hyperlink: bool = False) -> None:
+         """Write *w* cells of text *s* at *write_col*, handling wide-char splitting."""
+         nonlocal captured_style
+-        if not s and w == 0:
++        if w == 0:
++            # Zero-width: a cell here would be overwritten by the next write.
++            if s:
++                _queue(write_col, s)
++                if propagate_sgr and captured_style is None:
++                    captured_style = current_style
+             return
+         for offset in range(w):
+             src_col = write_col + offset
+-            if src_col > 0 and cells.get(src_col - 1, ('', 0))[1] == 2:
+-                cells[src_col - 1] = (fillchar, 1)
++            left = cells.get(src_col - 1)
++            if left is not None and left[1] == 2:
++                cells[src_col - 1] = (fillchar, 1, left[2])
+                 hyperlink_cells.discard(src_col - 1)
+-            if cells.get(src_col, ('', 0))[1] == 2:
+-                cells[src_col + 1] = (fillchar, 1)
++            current = cells.get(src_col)
++            if current is not None and current[1] == 2:
++                cells[src_col + 1] = (fillchar, 1, current[2])
+                 hyperlink_cells.discard(src_col + 1)
+             cells.pop(src_col, None)
+             hyperlink_cells.discard(src_col)
+-        cells[write_col] = (s, w)
++        cells[write_col] = (s, w, current_style)
+         if is_hyperlink:
+             for offset in range(w):
+                 hyperlink_cells.add(write_col + offset)
+@@ -555,16 +598,30 @@ def _clip_painter(
+     while idx < len(text):
+         char = text[idx]
+ 
+-        # Early exit: past visible region, SGR captured, no escape ahead.
+-        if col >= end and captured_style is not None and char != '\x1b':
+-            break
++        # Early exit: past visible region.
++        if col >= end and char not in '\r\x08\t\x1b':
++            # Movement right-of the window can still rewinds back into it.
++            if next_movement is None or 0 <= next_movement < idx:
++                # Any match starts with one of these, and rfind is far cheaper.
++                if max(text.rfind('\x08'), text.rfind('\r'), text.rfind('\x1b')) < idx:
++                    next_movement = -1
++                else:
++                    found = _HORIZONTAL_CURSOR_MOVEMENT.search(text, idx)
++                    next_movement = -1 if found is None else found.end()
++            if next_movement < 0:
++                if captured_style is not None:
++                    break
++                next_esc = text.find('\x1b', idx + 1)
++                if next_esc == -1:
++                    break
++                idx = next_esc
++                continue
+ 
+         if char == '\x1b':
+             m = _SEQUENCE_CLASSIFY.match(text, idx)
+             if not m:
+                 # Record lone ESC as a zero-width sequence at current column.
+-                sequences.append((col, seq_order, char))
+-                seq_order += 1
++                _queue(col, char)
+                 idx += 1
+                 continue
+ 
+@@ -573,11 +630,10 @@ def _clip_painter(
+             # _apply_sgr_wrap(); those inside the clip window are emitted at
+             # their original position; those at or beyond *end* are dropped.
+             if m.group('sgr_params') is not None and propagate_sgr and current_style is not None:
+-                current_style = _sgr_state_update(current_style, m.group())
++                sgr_params = tuple(_parse_sgr_params(m.group()))
++                current_style = _sgr_state_apply(current_style, sgr_params)
+                 if captured_style is not None and col < end:
+-                    sequences.append((col, seq_order, m.group()))
+-                    seq_order += 1
+-                    end_style = current_style
++                    _queue(col, m.group(), sgr_params)
+                 idx = m.end()
+                 continue
+ 
+@@ -590,8 +646,7 @@ def _clip_painter(
+                     params=hl_state, match_end=m.end(), col=col,
+                 )
+                 if r.action is _HyperlinkAction.NO_CLOSE:
+-                    sequences.append((col, seq_order, m.group()))
+-                    seq_order += 1
++                    _queue(col, m.group())
+                     idx = m.end()
+                 elif r.action is _HyperlinkAction.EMPTY:
+                     idx = r.close_end
+@@ -599,19 +654,17 @@ def _clip_painter(
+                     col += r.inner_width
+                     idx = r.close_end
+                 else:
+-                    sequences.append((col, seq_order, r.open_seq))
+-                    seq_order += 1
++                    _queue(col, r.open_seq)
+                     _write_cells(r.clipped_inner, r.clipped_width, col,
+                                  is_hyperlink=True)
+                     col += r.clipped_width
+-                    sequences.append((col, seq_order, r.close_seq))
+-                    seq_order += 1
+                     # Inner text is clipped with propagate_sgr=False, so any SGR
+-                    # sequences it emits are verbatim: fold them into our state.
++                    # sequences it emits are verbatim: fold them into our state
++                    # before queueing the close, which follows them in output order.
+                     if propagate_sgr and current_style is not None:
+                         for sgr_m in _SGR_PATTERN.finditer(r.clipped_inner):
+                             current_style = _sgr_state_update(current_style, sgr_m.group())
+-                            end_style = current_style
++                    _queue(col, r.close_seq)
+                     col = r.hl_col_end
+                     idx = r.close_end
+                 continue
+@@ -672,8 +725,7 @@ def _clip_painter(
+                 continue
+ 
+             # Any other recognized sequence: preserve as-is.
+-            sequences.append((col, seq_order, m.group()))
+-            seq_order += 1
++            _queue(col, m.group())
+             idx = m.end()
+             continue
+ 
+@@ -694,13 +746,11 @@ def _clip_painter(
+         if char == '\t':
+             if tabsize > 0:
+                 next_tab = col + (tabsize - (col % tabsize))
+-                while col < next_tab:
+-                    if start <= col < end:
+-                        _write_cells(fillchar, 1, col)
+-                    col += 1
+-            else:
+-                sequences.append((col, seq_order, '\t'))
+-                seq_order += 1
++                for fill_col in range(max(col, start), min(next_tab, end)):
++                    _write_cells(' ', 1, fill_col)
++                col = next_tab
++            elif start <= col < end:
++                _queue(col, '\t')
+             idx += 1
+             continue
+ 
+@@ -712,8 +762,7 @@ def _clip_painter(
+         # Emit grapheme or fillchar depending on visibility within clip window.
+         if grapheme_w == 0:
+             if start <= col < end:
+-                sequences.append((col, seq_order, grapheme))
+-                seq_order += 1
++                _queue(col, grapheme)
+         elif col >= start and col + grapheme_w <= end:
+             _write_cells(grapheme, grapheme_w, col)
+         elif col < end and col + grapheme_w > start:
+@@ -724,8 +773,10 @@ def _clip_painter(
+         col += grapheme_w
+         idx += len(grapheme)
+ 
+-    return (_reconstruct_painter(cells, sequences, start, end, fillchar),
+-            captured_style, end_style)
++    result, end_style = _reconstruct_painter(
++        cells, sequences, start, end, fillchar,
++        current_style=captured_style)
++    return result, captured_style, end_style
+ 
+ 
+ def clip(
+@@ -821,6 +872,11 @@ def clip(
+ 
+     Set ``propagate_sgr=False`` to disable this behavior.
+ 
++    ``fillchar`` cells are emitted in the SGR state in effect at that point in
++    the output, never reset to the default style.  Gaps left by cursor movement
++    and the replacement cells of a wide character split at a boundary therefore
++    inherit the surrounding style.
++
+     .. note::
+ 
+        Segmentation follows UAX #29 grapheme clusters. Tamil, Kannada and Sinhala may be clipped
+diff --git a/wcwidth/_wcswidth.py b/wcwidth/_wcswidth.py
+index 59e9cd2..95064d4 100644
+--- a/wcwidth/_wcswidth.py
++++ b/wcwidth/_wcswidth.py
+@@ -101,7 +101,7 @@ def wcswidth(
+ 
+     _wcwidth = wcwidth if ambiguous_width == 1 else lambda c: wcwidth(c, 'auto', ambiguous_width)
+ 
+-    end = len(pwcs) if n is None else n
++    end = len(pwcs) if n is None else min(n, len(pwcs))
+     total_width = 0
+     idx = 0
+ 
+@@ -267,7 +267,7 @@ def wcstwidth(
+     # Select wcwidth call pattern for best lru_cache performance
+     _wcwidth = wcwidth if ambiguous_width == 1 else lambda c: wcwidth(c, 'auto', ambiguous_width)
+ 
+-    end = len(pwcs) if n is None else n
++    end = len(pwcs) if n is None else min(n, len(pwcs))
+     total_width = 0
+     idx = 0
+ 
+diff --git a/wcwidth/escape_sequences.py b/wcwidth/escape_sequences.py
+index ec07b5c..b6fc1f6 100644
+--- a/wcwidth/escape_sequences.py
++++ b/wcwidth/escape_sequences.py
+@@ -33,8 +33,9 @@ ZERO_WIDTH_PATTERN = re.compile(
+     r'\x1bP[^\x1b\x07]*(?:\x07|\x1b\\)|'
+     # PM sequences
+     r'\x1b\^[^\x1b\x07]*(?:\x07|\x1b\\)|'
+-    # Character set designation (subset of nF, handled separately for clarity)
+-    r'\x1b[()].|'
++    # Character set designation (subset of nF, handled separately for clarity).
++    # The final byte is (?s:.) so a newline terminates it like any other byte.
++    r'\x1b[()](?s:.)|'
+     # nF sequences: ESC + one or more intermediate bytes (0x20-0x2F) + final byte (0x30-0x7E)
+     r'\x1b[\x20-\x2f]+[\x30-\x7e]|'
+     # Fe sequences (C1 controls)
+@@ -45,6 +46,19 @@ ZERO_WIDTH_PATTERN = re.compile(
+     r'\x1b[\x60-\x7e]'
+ )
+ 
++# TEXT_SIZING_PATTERN with named groups, shared by the two patterns below.
++_TEXT_SIZING_NAMED = (r'\x1b\]66;(?P<ts_meta>[^;\x07\x1b]*)'
++                      r'(?:;(?P<ts_text>[^\x07\x1b]*))?(?P<ts_term>\x07|\x1b\\)')
++
++# One alternation: a separate OSC 66 pass would splice the text around each removal.
++_STRIP_WITH_TEXT_SIZING = re.compile(_TEXT_SIZING_NAMED + '|' + ZERO_WIDTH_PATTERN.pattern)
++
++
++def _strip_repl(match: "re.Match[str]") -> str:
++    """Keep the inner text of an OSC 66 match, drop every other sequence."""
++    return match.group('ts_text') or ''
++
++
+ # Cursor right movement: CSI [n] C, parameter may be parsed by width()
+ CURSOR_RIGHT_SEQUENCE = re.compile(r'\x1b\[(\d*)C')
+ 
+@@ -72,8 +86,7 @@ _SEQUENCE_CLASSIFY = re.compile(
+     + '|' + CURSOR_HPA_SEQUENCE.pattern.replace('(', '(?P<hpa_n>', 1)
+     + '|' + CURSOR_RIGHT_SEQUENCE.pattern.replace('(', '(?P<cforward_n>', 1)
+     + '|' + CURSOR_LEFT_SEQUENCE.pattern.replace('(', '(?P<cbackward_n>', 1)
+-    + '|' + (r'\x1b\]66;(?P<ts_meta>[^;\x07\x1b]*)'
+-             r'(?:;(?P<ts_text>[^\x07\x1b]*))?(?P<ts_term>\x07|\x1b\\)')
++    + '|' + _TEXT_SIZING_NAMED
+     + '|' + r'(?P<other_seq>(?:' + ZERO_WIDTH_PATTERN.pattern + '))'
+ )
+ 
+@@ -191,5 +204,5 @@ def strip_sequences(text: str) -> str:
+         '[view]'
+     """
+     if '\x1b]66;' in text:
+-        text = TEXT_SIZING_PATTERN.sub(r'\2', text)
++        return _STRIP_WITH_TEXT_SIZING.sub(_strip_repl, text)
+     return ZERO_WIDTH_PATTERN.sub('', text)
+diff --git a/wcwidth/grapheme.py b/wcwidth/grapheme.py
+index ae92de1..67e3aa4 100644
+--- a/wcwidth/grapheme.py
++++ b/wcwidth/grapheme.py
+@@ -147,7 +147,8 @@ def _simple_break_check(prev_gcb: GCB, curr_gcb: GCB) -> Optional[BreakResult]:
+ 
+     # GB4: (Control|CR|LF) ÷
+     if prev_gcb in (GCB.CONTROL, GCB.CR, GCB.LF):
+-        return BreakResult(should_break=True, ri_count=0)
++        return BreakResult(should_break=True,
++                           ri_count=1 if curr_gcb == GCB.REGIONAL_INDICATOR else 0)
+ 
+     # GB5: ÷ (Control|CR|LF)
+     if curr_gcb in (GCB.CONTROL, GCB.CR, GCB.LF):
+@@ -175,7 +176,8 @@ def _simple_break_check(prev_gcb: GCB, curr_gcb: GCB) -> Optional[BreakResult]:
+ 
+     # GB9b: Prepend x
+     if prev_gcb == GCB.PREPEND:
+-        return BreakResult(should_break=False, ri_count=0)
++        return BreakResult(should_break=False,
++                           ri_count=1 if curr_gcb == GCB.REGIONAL_INDICATOR else 0)
+ 
+     # GB9c and GB11 need lookback - return None to signal complex check needed
+     # GB12/13 (RI pairs) need ri_count state - also handled in main function
+diff --git a/wcwidth/hyperlink.py b/wcwidth/hyperlink.py
+index 4278b9f..cf84c1b 100644
+--- a/wcwidth/hyperlink.py
++++ b/wcwidth/hyperlink.py
+@@ -44,7 +44,7 @@ class HyperlinkParams(typing.NamedTuple):
+             >>> HyperlinkParams.parse('\x1b]8;;http://example.com\x07')
+             HyperlinkParams(url='http://example.com', params='', terminator='\x07')
+         """
+-        m = HYPERLINK_OPEN_RE.match(seq)
++        m = HYPERLINK_OPEN_RE.fullmatch(seq)
+         if m is None:
+             return None
+         return cls(url=m.group(2), params=m.group(1), terminator=m.group(3))
+diff --git a/wcwidth/sgr_state.py b/wcwidth/sgr_state.py
+index d15f68e..026abdb 100644
+--- a/wcwidth/sgr_state.py
++++ b/wcwidth/sgr_state.py
+@@ -11,6 +11,7 @@ from __future__ import annotations
+ # std imports
+ import re
+ from enum import IntEnum
++from functools import lru_cache
+ 
+ from typing import TYPE_CHECKING, Iterator, NamedTuple
+ 
+@@ -121,6 +122,23 @@ def _sgr_state_is_active(state: _SGRState) -> bool:
+             or state.foreground is not None or state.background is not None)
+ 
+ 
++def _color_params_to_str(color: tuple[int, ...]) -> str:
++    """
++    Join color parameters, preserving the ITU T.416 colon form where it was used.
++
++    ``38:2:<colour space id>:R:G:B`` carries a colour space element that the legacy
++    ``38;2;R;G;B`` form has no slot for, so joining it with ``;`` would shift R, G and B
++    one position and leave a trailing parameter.
++
++    :param color: Color parameters as parsed by :func:`_parse_sgr_params`.
++    :returns: Parameter string for embedding in an SGR sequence.
++    """
++    if len(color) > 5 and color[1] == 2:
++        return ':'.join(str(p) for p in color)
++    return ';'.join(str(p) for p in color)
++
++
++@lru_cache(maxsize=1024)
+ def _sgr_state_to_sequence(state: _SGRState) -> str:
+     """
+     Generate minimal SGR sequence to restore this state from reset.
+@@ -142,9 +160,9 @@ def _sgr_state_to_sequence(state: _SGRState) -> str:
+ 
+     # Add color params (already formatted as tuples)
+     if state.foreground is not None:
+-        params.append(';'.join(str(p) for p in state.foreground))
++        params.append(_color_params_to_str(state.foreground))
+     if state.background is not None:
+-        params.append(';'.join(str(p) for p in state.background))
++        params.append(_color_params_to_str(state.background))
+ 
+     return f'\x1b[{";".join(params)}m'
+ 
+@@ -234,17 +252,18 @@ def _parse_extended_color(
+     return None
+ 
+ 
+-def _sgr_state_update(state: _SGRState, sequence: str) -> _SGRState:
++@lru_cache(maxsize=4096)
++def _sgr_state_apply(state: _SGRState,
++                     params_list: tuple[int | tuple[int, ...], ...]) -> _SGRState:
+     # pylint: disable=too-many-branches,too-complex,too-many-statements
+     # NOTE: When minimum Python version is 3.10+, this can be simplified using match/case.
+     """
+-    Parse SGR sequence and return new state with updates applied.
++    Return *state* with a parsed SGR parameter list applied.
+ 
+     :param state: Current SGR state.
+-    :param sequence: SGR escape sequence string.
++    :param params_list: Parameter values from :func:`_parse_sgr_params`.
+     :returns: New SGRState with updates applied.
+     """
+-    params_list = _parse_sgr_params(sequence)
+     params = iter(params_list)
+     for p in params:
+         # Handle colon-separated extended colors (ITU T.416 format)
+@@ -315,6 +334,17 @@ def _sgr_state_update(state: _SGRState, sequence: str) -> _SGRState:
+     return state
+ 
+ 
++def _sgr_state_update(state: _SGRState, sequence: str) -> _SGRState:
++    """
++    Parse SGR sequence and return new state with updates applied.
++
++    :param state: Current SGR state.
++    :param sequence: SGR escape sequence string.
++    :returns: New SGRState with updates applied.
++    """
++    return _sgr_state_apply(state, tuple(_parse_sgr_params(sequence)))
++
++
+ def propagate_sgr(lines: Sequence[str]) -> list[str]:
+     r"""
+     Propagate SGR codes across wrapped lines.
+diff --git a/wcwidth/textwrap.py b/wcwidth/textwrap.py
+index fc3a810..f839a8a 100644
+--- a/wcwidth/textwrap.py
++++ b/wcwidth/textwrap.py
+@@ -372,6 +372,8 @@ class SequenceTextWrapper(textwrap.TextWrapper):
+                 del current_line[-1]
+                 if sequences and current_line:
+                     current_line[-1] = current_line[-1] + sequences
++                elif sequences and chunks:
++                    chunks[-1] = sequences + chunks[-1]
+ 
+             if current_line:
+                 # Check whether this is a normal append or max_lines
+@@ -389,6 +391,14 @@ class SequenceTextWrapper(textwrap.TextWrapper):
+                         no_more_content
+                         and current_width <= line_width):
+                     line_content = ''.join(current_line)
++                    if (self.drop_whitespace and '\x1b' in line_content
++                            and not self._strip_sequences(current_line[-1]).strip()):
++                        visible_content = self._strip_sequences(line_content)
++                        if visible_content and not visible_content.strip():
++                            # A whitespace-only line is emitted only when a later chunk
++                            # follows it, so chunks is never empty here.
++                            chunks[-1] = self._extract_sequences(line_content) + chunks[-1]
++                            continue
+ 
+                     # Track hyperlink state through this line's content
+                     new_state = self._track_hyperlink_state(line_content, hyperlink_state)
+@@ -435,6 +445,8 @@ class SequenceTextWrapper(textwrap.TextWrapper):
+                     # (matches CPython #140627 fix behavior)
+                     if self.drop_whitespace:
+                         line_content = line_content.rstrip()
++                        if not line_content:
++                            continue
+                     lines.append(indent + line_content)
+                     is_first_line = False
+                 else:
+@@ -505,30 +517,29 @@ class SequenceTextWrapper(textwrap.TextWrapper):
+         if self.break_long_words:
+             break_at_hyphen = False
+             hyphen_end = 0
++            # End of the prefix that fits within space_left by display width.
++            prefix_end = self._find_break_position(chunk, space_left)
+ 
+-            # Handle break_on_hyphens: find last hyphen within space_left
++            # Handle break_on_hyphens: find last hyphen in the portion that fits.
+             if self.break_on_hyphens:
+-                # Strip sequences to find hyphen in logical text
+-                stripped = self._strip_sequences(chunk)
+-                if len(stripped) > space_left:
+-                    # Find last hyphen in the portion that fits
+-                    hyphen_pos = stripped.rfind('-', 0, space_left)
+-                    if hyphen_pos > 0 and any(c != '-' for c in stripped[:hyphen_pos]):
+-                        # Map back to original position including sequences
+-                        hyphen_end = self._map_stripped_pos_to_original(chunk, hyphen_pos + 1)
+-                        break_at_hyphen = True
++                stripped = self._strip_sequences(chunk[:prefix_end])
++                hyphen_pos = stripped.rfind('-')
++                if hyphen_pos > 0 and any(c != '-' for c in stripped[:hyphen_pos]):
++                    # Map back to original position including sequences
++                    hyphen_end = self._map_stripped_pos_to_original(chunk, hyphen_pos + 1)
++                    break_at_hyphen = True
+ 
+             # Break at grapheme boundaries to avoid splitting multi-codepoint characters
+             if break_at_hyphen:
+                 actual_end = hyphen_end
+             else:
+-                actual_end = self._find_break_position(chunk, space_left)
+-                # If no progress possible (e.g., wide char exceeds line width),
+-                # force at least one grapheme to avoid infinite loop.
+-                # Only force when cur_line is empty; if line has content,
+-                # appending nothing is safe and the line will be committed.
+-                if actual_end == 0 and not cur_line:
+-                    actual_end = self._find_first_grapheme_end(chunk)
++                actual_end = prefix_end
++                # Include first visible unit when break would take only leading sequences.
++                if not cur_line and (
++                        actual_end == 0
++                        or (actual_end < len(chunk)
++                            and self._width(chunk[:actual_end]) == 0)):
++                    actual_end = self._find_first_visible_break(chunk)
+             cur_line.append(chunk[:actual_end])
+             reversed_chunks[-1] = chunk[actual_end:]
+ 
+@@ -583,9 +594,15 @@ class SequenceTextWrapper(textwrap.TextWrapper):
+         # exceeds and we return from within the loop. Type checker requires this.
+         return idx  # pragma: no cover
+ 
+-    def _find_first_grapheme_end(self, text: str) -> int:
+-        """Find the end position of the first grapheme."""
+-        return len(next(iter_graphemes(text)))
++    def _find_first_visible_break(self, text: str) -> int:
++        """End of leading escape sequences plus the first grapheme."""
++        idx = 0
++        while idx < len(text) and text[idx] == '\x1b':
++            match = ZERO_WIDTH_PATTERN.match(text, idx)
++            if match is None:
++                break
++            idx = match.end()
++        return idx + len(next(iter_graphemes(text, start=idx)))
+ 
+     def _rstrip_visible(self, text: str) -> str:
+         """Strip trailing visible whitespace, preserving trailing sequences."""

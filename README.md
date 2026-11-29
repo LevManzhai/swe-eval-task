@@ -26,6 +26,7 @@ because that's how I got to the ones that work.
 
 | Task | Repo | Type | Result |
 |---|---|---|---|
+| [`tasks/wcwidth-terminal-edge-cases`](tasks/wcwidth-terminal-edge-cases) | [wcwidth](https://github.com/jquast/wcwidth) | Bug hunt: thirteen UAX #29, escape-sequence, `clip()` and `wrap()` bugs, graded on upstream's own tests | **Accepted**: 0 of 3 attempts passed (195, 188, 136 / 235) |
 | [`tasks/platformdirs-xdg-edge-cases`](tasks/platformdirs-xdg-edge-cases) | [platformdirs](https://github.com/tox-dev/platformdirs) | Bug hunt: fourteen XDG, `user-dirs.dirs`, runtime-directory safety and root-handling bugs, graded on upstream's own tests | **Accepted**: 0 of 3 attempts passed (367, 368, 368 / 370); verdict rests on one safety rule, see notes |
 | [`tasks/mistune-markdown-edge-cases`](tasks/mistune-markdown-edge-cases) | [mistune](https://github.com/lepture/mistune) | Bug hunt: 21 parsing and renderer bugs (CommonMark, plugins, Markdown and RST output), round-trip checks | **Accepted**: 0 of 3 attempts passed (80, 95, 86 / 97) |
 | [`tasks/markdown-it-commonmark`](tasks/markdown-it-commonmark) | [markdown-it-py](https://github.com/executablebooks/markdown-it-py) | Bug hunt: ten CommonMark 0.31.2, URL, API and quadratic-time (DoS) bugs, no oracle | **Accepted**: 0 of 3 attempts passed (60, 58, 56 / 67) |
