@@ -3,7 +3,7 @@
 > **Status: accepted.** Three of three one-shot attempts failed (195, 188 and
 > 136 of 235 hidden test cases). All three miss `wrap()` keeping colours when
 > it drops leading whitespace, and two `clip()` cases. `run.sh` passes all
-> 31 of its checks. Details at the end of [`NOTES.md`](NOTES.md).
+> 32 of its checks. Details at the end of [`NOTES.md`](NOTES.md).
 
 [wcwidth](https://github.com/jquast/wcwidth) tells prompt_toolkit, rich,
 pip and many terminal applications how many cells a string takes on a

@@ -85,7 +85,7 @@ changes.
 
 ## Checking the checker
 
-`run.sh` runs 31 checks on the starting state, the reference, one
+`run.sh` runs 32 checks on the starting state, the reference, one
 alternative and thirteen wrong solutions. Each is checked against the
 upstream suite and the hidden tests.
 
