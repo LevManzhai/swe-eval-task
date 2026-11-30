@@ -1,0 +1,2216 @@
+diff --git a/babel/core.py b/babel/core.py
+index ed271f9..da93377 100644
+--- a/babel/core.py
++++ b/babel/core.py
+@@ -419,8 +419,26 @@ class Locale:
+         else:
+             language, territory, script, variant = parts
+             modifier = None
+-        language = get_global('language_aliases').get(language, language)
+-        territory = get_global('territory_aliases').get(territory or '', (territory,))[0]
++        language_alias = get_global('language_aliases').get(language)
++        complex_alias = bool(language_alias and '_' in language_alias)
++        if language_alias:
++            # A language alias may also carry a script and/or territory
++            # (e.g. "sh" -> "sr_Latn", "cnr" -> "sr_ME"); those only apply
++            # when the identifier does not specify its own.
++            alias_parts = parse_locale(language_alias)
++            language = alias_parts[0]
++            territory = territory or alias_parts[1]
++            script = script or alias_parts[2]
++            variant = variant or alias_parts[3]
++        territory_replacements = get_global('territory_aliases').get(territory or '', (territory,))
++        territory = territory_replacements[0]
++        if len(territory_replacements) > 1:
++            # Pick the replacement most likely for the language, if any.
++            likely_language = get_global('likely_subtags').get(language)
++            if likely_language:
++                likely_territory = parse_locale(likely_language)[1]
++                if likely_territory in territory_replacements:
++                    territory = likely_territory
+         script = get_global('script_aliases').get(script or '', script)
+         variant = get_global('variant_aliases').get(variant or '', variant)
+ 
+@@ -431,6 +449,13 @@ class Locale:
+ 
+         parts = language, territory, script, variant, modifier
+ 
++        # The identifier with its (multi-part) language alias replaced may
++        # exist as such (e.g. "sh" -> "sr_Latn").
++        if complex_alias:
++            locale = _try_load(parts)
++            if locale is not None:
++                return locale
++
+         # First match: try the whole identifier
+         new_id = get_locale_identifier(parts)
+         likely_subtag = get_global('likely_subtags').get(new_id)
+@@ -450,7 +475,7 @@ class Locale:
+                 language2, _, script2, variant2 = parts2
+                 modifier2 = None
+             locale = _try_load_reducing(
+-                (language2, territory, script2, variant2, modifier2),
++                (language2, territory, script or script2, variant or variant2, modifier or modifier2),
+             )
+             if locale is not None:
+                 return locale
+diff --git a/babel/dates.py b/babel/dates.py
+index bbf447f..7431028 100644
+--- a/babel/dates.py
++++ b/babel/dates.py
+@@ -423,9 +423,11 @@ def get_datetime_format(
+     :param locale: the `Locale` object, or a locale string. Defaults to the system time locale.
+     """
+     patterns = Locale.parse(locale or LC_TIME).datetime_formats
+-    if format not in patterns:
+-        format = None
+-    return patterns[format]
++    if format in patterns:
++        return patterns[format]
++    if None in patterns:
++        return patterns[None]
++    raise KeyError(format)
+ 
+ 
+ def get_time_format(
+@@ -524,6 +526,56 @@ def get_timezone_gmt(
+     return pattern % (sign, hours, seconds // 60)
+ 
+ 
++def _get_offset_seconds(datetime: _Instant) -> int:
++    dt = _ensure_datetime_tzinfo(_get_datetime(datetime))
++    offset = dt.tzinfo.utcoffset(dt)
++    return offset.days * 24 * 60 * 60 + offset.seconds
++
++
++def _format_iso8601_offset(
++    datetime: _Instant,
++    *,
++    extended: bool,
++    return_z: bool,
++    with_seconds: bool,
++) -> str:
++    """Format the UTC offset of `datetime` as an ISO 8601 offset (``+HHmm[ss]``
++    or ``+HH:mm[:ss]``), optionally using ``Z`` for a zero offset."""
++    seconds = _get_offset_seconds(datetime)
++    if return_z and seconds == 0:
++        return 'Z'
++    sign = '-' if seconds < 0 else '+'
++    hours, rest = divmod(abs(seconds), 3600)
++    minutes, secs = divmod(rest, 60)
++    sep = ':' if extended else ''
++    result = f'{sign}{hours:02d}{sep}{minutes:02d}'
++    if with_seconds and secs:
++        result += f'{sep}{secs:02d}'
++    return result
++
++
++def _format_localized_gmt_short(
++    datetime: _Instant,
++    locale: Locale | str | None = None,
++) -> str:
++    """Format the short localized GMT format (e.g. ``GMT-8``, ``GMT+5:30``),
++    as used by the ``O`` pattern field."""
++    locale = Locale.parse(locale or LC_TIME)
++    seconds = _get_offset_seconds(datetime)
++    gmt_format = locale.zone_formats['gmt']
++    if seconds == 0:
++        return (gmt_format % '').strip()
++    sign = '-' if seconds < 0 else '+'
++    hours, rest = divmod(abs(seconds), 3600)
++    minutes, secs = divmod(rest, 60)
++    offset = f'{sign}{hours}'
++    if minutes or secs:
++        offset += f':{minutes:02d}'
++    if secs:
++        offset += f':{secs:02d}'
++    return gmt_format % offset
++
++
+ def get_timezone_location(
+     dt_or_tzinfo: _DtOrTzinfo = None,
+     locale: Locale | str | None = None,
+@@ -727,7 +779,12 @@ def get_timezone_name(
+ 
+     # If we have a concrete datetime, we assume that the result can't be
+     # independent of daylight savings time, so we return the GMT offset
++    # (the short specific format falls back to the short localized GMT format).
+     if dt is not None:
++        if dt.tzinfo is None:
++            dt = dt.replace(tzinfo=tzinfo)
++        if width == 'short':
++            return _format_localized_gmt_short(dt, locale=locale)
+         return get_timezone_gmt(dt, width=width, locale=locale)
+ 
+     return get_timezone_location(dt_or_tzinfo, locale=locale)
+@@ -804,16 +861,31 @@ def format_datetime(
+ 
+     locale = Locale.parse(locale or LC_TIME)
+     if format in ('full', 'long', 'medium', 'short'):
+-        return (
+-            get_datetime_format(format, locale=locale)
+-            .replace("'", "")
+-            .replace('{0}', format_time(datetime, format, tzinfo=None, locale=locale))
+-            .replace('{1}', format_date(datetime, format, locale=locale))
++        return _apply_datetime_glue_pattern(
++            get_datetime_format(format, locale=locale),
++            format_time(datetime, format, tzinfo=None, locale=locale),
++            format_date(datetime, format, locale=locale),
+         )
+     else:
+         return parse_pattern(format).apply(datetime, locale)
+ 
+ 
++def _apply_datetime_glue_pattern(pattern: str, time_part: str, date_part: str) -> str:
++    """Combine a formatted time (``{0}``) and date (``{1}``) using a CLDR
++    date-time "glue" pattern, honoring quoted literal text (``''`` is a
++    literal single quote) and substituting each placeholder exactly once."""
++    result = []
++    for m in re.finditer(r"'([^']*)'|\{([01])\}|([^'{]+|\{)", str(pattern)):
++        quoted, placeholder, text = m.groups()
++        if placeholder is not None:
++            result.append(time_part if placeholder == '0' else date_part)
++        elif text is not None:
++            result.append(text)
++        else:
++            result.append(quoted or "'")
++    return ''.join(result)
++
++
+ def format_relative_datetime(
+     relative_date: str,
+     time: datetime.time | datetime.datetime | float | None = None,
+@@ -858,11 +930,10 @@ def format_relative_datetime(
+         locale.datetime_formats_relative.get(format)
+         or get_datetime_format(format, locale=locale)
+     )
+-    return (
+-        pattern
+-        .replace("'", "")
+-        .replace('{0}', format_time(time, format, tzinfo=tzinfo, locale=locale))
+-        .replace('{1}', relative_date)
++    return _apply_datetime_glue_pattern(
++        pattern,
++        format_time(time, format, tzinfo=tzinfo, locale=locale),
++        relative_date,
+     )
+ 
+ 
+@@ -968,7 +1039,7 @@ def format_skeleton(
+     >>> format_skeleton('GH', t, fuzzy=True, locale='fi_FI')  # GH is not in the Finnish locale and there is no close match, an error is thrown
+     Traceback (most recent call last):
+         ...
+-    KeyError: None
++    KeyError: 'GH'
+ 
+     After the skeleton is resolved to a pattern `format_datetime` is called so
+     all timezone processing etc is the same as for that.
+@@ -983,8 +1054,11 @@ def format_skeleton(
+     :param locale: a `Locale` object or a locale identifier. Defaults to the system time locale.
+     """
+     locale = Locale.parse(locale or LC_TIME)
++    requested_skeleton = skeleton
+     if fuzzy and skeleton not in locale.datetime_skeletons:
+         skeleton = match_skeleton(skeleton, locale.datetime_skeletons)
++    if skeleton is None or skeleton not in locale.datetime_skeletons:
++        raise KeyError(requested_skeleton)
+     format = locale.datetime_skeletons[skeleton]
+     return format_datetime(datetime, format, tzinfo, locale)
+ 
+@@ -1217,6 +1291,7 @@ def format_interval(
+     # > chain up to, but not including root.
+ 
+     interval_formats = locale.interval_formats
++    requested_skeleton = skeleton
+ 
+     if skeleton not in interval_formats or not skeleton:
+         # > If no match was found from the previous step, check what the closest
+@@ -1230,7 +1305,7 @@ def format_interval(
+             skeleton = None
+         if not skeleton:  # Still no match whatsoever?
+             # > Otherwise, format the start and end datetime using the fallback pattern.
+-            return _format_fallback_interval(start, end, skeleton, tzinfo, locale)
++            return _format_fallback_interval(start, end, requested_skeleton, tzinfo, locale)
+ 
+     skel_formats = interval_formats[skeleton]
+ 
+@@ -1259,6 +1334,8 @@ def format_interval(
+ 
+     # > Otherwise, format the start and end datetime using the fallback pattern.
+ 
++    if requested_skeleton in locale.datetime_skeletons:
++        skeleton = requested_skeleton
+     return _format_fallback_interval(start, end, skeleton, tzinfo, locale)
+ 
+ 
+@@ -1359,6 +1436,103 @@ def _expand_two_digit_year(year: int) -> int:
+     return expanded
+ 
+ 
++def _pattern_field_order(pattern: str) -> list[tuple[str, int]]:
++    """Return the ``(char, count)`` pairs of the fields in a date/time pattern,
++    in order of appearance (literal text is skipped)."""
++    try:
++        tokens = tokenize_pattern(pattern)
++    except Exception:  # pragma: no cover  # tokenizing never fails on str
++        return []
++    return [tok_value for tok_type, tok_value in tokens if tok_type == "field"]  # type: ignore[misc]
++
++
++def _name_regex(name: str, boundaries: bool) -> str:
++    parts = name.strip().split()
++    body = r'\s*'.join(re.escape(part) for part in parts)
++    if name.endswith('.'):
++        body = body[: -len(re.escape('.'))] + r'\.?'
++    if boundaries:
++        stripped = name.strip().rstrip('.')
++        if stripped and stripped[0].isalpha():
++            body = r'(?<![^\W\d_])' + body
++        if stripped and stripped[-1].isalpha():
++            body = body + r'(?![^\W\d_])'
++    return body
++
++
++def _find_name(string: str, names: Iterable[tuple[object, str]]) -> tuple[object, int, int] | None:
++    """Find the longest of the given ``(key, name)`` pairs in `string`
++    (case-insensitively); returns ``(key, start, end)`` or None."""
++    names = [(key, name) for key, name in names if name and name.strip()]
++    for boundaries in (True, False):
++        best = None
++        for key, name in names:
++            m = re.search(_name_regex(name, boundaries), string, flags=re.IGNORECASE)
++            if m and (best is None or (m.end() - m.start()) > (best[2] - best[1])):
++                best = (key, m.start(), m.end())
++        if best is not None:
++            return best
++    return None
++
++
++def _iter_month_names(locale: Locale, num: int) -> Iterable[tuple[int, str]]:
++    widths = ['wide', 'abbreviated'] + (['narrow'] if num >= 5 else [])
++    for context in ('format', 'stand-alone'):
++        for width in widths:
++            try:
++                names = locale.months[context][width]
++            except KeyError:
++                continue
++            yield from names.items()
++
++
++def _iter_period_names(locale: Locale) -> Iterable[tuple[str, str]]:
++    for context in ('format', 'stand-alone'):
++        for width in ('wide', 'abbreviated', 'narrow'):
++            try:
++                names = locale.day_periods[context][width]
++            except KeyError:
++                continue
++            yield from names.items()
++
++
++def _iter_day_names(locale: Locale) -> Iterable[tuple[int, str]]:
++    for context in ('format', 'stand-alone'):
++        for width in ('wide', 'abbreviated', 'short'):
++            try:
++                names = locale.days[context][width]
++            except KeyError:
++                continue
++            yield from names.items()
++
++
++_TEXT_FIELDS_WITH_NAMES = {'E', 'e', 'c'}
++_ZONE_FIELDS = set('zZOvVxX')
++_UTC_OFFSET_RE = re.compile(r'[+\-\u2212]\d{1,2}(?::?\d{2}){0,2}')
++
++
++def _remove_text_fields(string: str, fields: list[tuple[str, int]], locale: Locale) -> str:
++    """Remove the text of weekday names and time zone offsets (which may
++    contain digits) from the string to be parsed."""
++    if any(char in _TEXT_FIELDS_WITH_NAMES and num >= 3 for char, num in fields):
++        found = _find_name(string, _iter_day_names(locale))
++        if found is not None:
++            string = f"{string[:found[1]]} {string[found[2]:]}"
++    if any(char in _ZONE_FIELDS for char, num in fields):
++        string = _UTC_OFFSET_RE.sub(' ', string)
++    return string
++
++
++def _get_numbers(string: str) -> list[str]:
++    return re.findall(r'\d+', string)
++
++
++def _field_ranks(positions: dict[str, float]) -> dict[str, int]:
++    """Rank the given fields by their position in the pattern."""
++    present = sorted((pos, key) for key, pos in positions.items() if pos != math.inf)
++    return {key: rank for rank, (pos, key) in enumerate(present)}
++
++
+ def parse_date(
+     string: str,
+     locale: Locale | str | None = None,
+@@ -1388,18 +1562,28 @@ def parse_date(
+     >>> parse_date('01.04.04', locale='de_DE', format='short')
+     datetime.date(2004, 4, 1)
+ 
++    Month names, as produced by formats such as "medium" or "full", are
++    understood as well:
++
++    >>> parse_date('Apr 1, 2004', locale='en_US')
++    datetime.date(2004, 4, 1)
++    >>> parse_date('1. April 2004', locale='de_DE', format='long')
++    datetime.date(2004, 4, 1)
++
+     Two-digit years are placed within 80 years before and 20 years after
+     the current year.
+ 
+     :param string: the string containing the date
+-    :param locale: a `Locale` object or a locale identifier
+     :param locale: a `Locale` object or a locale identifier. Defaults to the system time locale.
+     :param format: the format to use, either an explicit date format,
+                    or one of "full", "long", "medium", or "short"
+-                   (see ``get_time_format``)
++                   (see ``get_date_format``)
++    :raise ParseError: if the string can not be parsed as a valid date
+     """
+-    numbers = re.findall(r'(\d+)', string)
+-    if not numbers:
++    if not isinstance(string, str):
++        raise ParseError(f"Expected a string, got {string!r}")
++    string = string.strip()
++    if not _get_numbers(string):
+         raise ParseError("No numbers were found in input")
+ 
+     use_predefined_format = format in ('full', 'long', 'medium', 'short')
+@@ -1416,30 +1600,62 @@ def parse_date(
+         except ValueError:
+             pass  # a locale format might fit better, so let's continue
+ 
++    locale = Locale.parse(locale or LC_TIME)
+     if use_predefined_format:
+         fmt = get_date_format(format=format, locale=locale)
+     else:
+         fmt = parse_pattern(format)
+-    format_str = fmt.pattern.lower()
+-    year_idx = format_str.index('y')
+-    month_idx = format_str.find('m')
+-    if month_idx < 0:
+-        month_idx = format_str.index('l')
+-    day_idx = format_str.index('d')
+ 
+-    indexes = sorted([(year_idx, 'Y'), (month_idx, 'M'), (day_idx, 'D')])
+-    indexes = {item[1]: idx for idx, item in enumerate(indexes)}
+-
+-    # FIXME: this currently only supports numbers, but should also support month
+-    #        names, both in the requested locale, and english
+-
+-    year = numbers[indexes['Y']]
+-    year = _expand_two_digit_year(int(year)) if len(year) == 2 else int(year)
+-    month = int(numbers[indexes['M']])
+-    day = int(numbers[indexes['D']])
+-    if month > 12:
+-        month, day = day, month
+-    return datetime.date(year, month, day)
++    positions: dict[str, float] = {'Y': math.inf, 'M': math.inf, 'D': math.inf}
++    month_width = 0
++    fields = _pattern_field_order(fmt.pattern)
++    for index, (char, num) in enumerate(fields):
++        if char in 'yYur' and positions['Y'] == math.inf:
++            positions['Y'] = index
++        elif char in 'MLm' and positions['M'] == math.inf:
++            positions['M'] = index
++            month_width = num if char in 'ML' else 0
++        elif char == 'd' and positions['D'] == math.inf:
++            positions['D'] = index
++    if math.inf in positions.values():
++        # Fall back to looking for the field letters anywhere in the pattern.
++        format_str = fmt.pattern.lower()
++        month_idx = format_str.find('m')
++        if month_idx < 0:
++            month_idx = format_str.find('l')
++        positions = {'Y': format_str.find('y'), 'M': month_idx, 'D': format_str.find('d')}
++        month_width = 0
++        if min(positions.values()) < 0:
++            raise ParseError(f"Unable to parse dates using the pattern {fmt.pattern!r}")
++
++    month = None
++    if month_width >= 3:
++        # The month is written out as a name; find it in the string.
++        found = _find_name(string, _iter_month_names(locale, month_width))
++        if found is None and locale.language != 'en':
++            found = _find_name(string, _iter_month_names(Locale('en'), month_width))
++        if found is not None:
++            month = int(found[0])  # type: ignore[call-overload]
++            string = f"{string[:found[1]]} {string[found[2]:]}"
++            positions['M'] = math.inf
++    string = _remove_text_fields(string, fields, locale)
++
++    numbers = _get_numbers(string)
++    ranks = _field_ranks(positions)
++    try:
++        year_str = numbers[ranks['Y']]
++        day = int(numbers[ranks['D']])
++        if month is None:
++            month = int(numbers[ranks['M']])
++            if month > 12:
++                month, day = day, month
++    except (IndexError, KeyError) as e:
++        raise ParseError(f"Unable to parse date from {string!r}") from e
++    year = _expand_two_digit_year(int(year_str)) if len(year_str) == 2 else int(year_str)
++    try:
++        return datetime.date(year, month, day)
++    except (ValueError, OverflowError) as e:
++        raise ParseError(f"Invalid date: {e}") from e
+ 
+ 
+ def parse_time(
+@@ -1459,6 +1675,8 @@ def parse_time(
+     datetime.time(15, 30)
+     >>> parse_time('15:30:00', format='H:mm:ss')
+     datetime.time(15, 30)
++    >>> parse_time('12:30:00\\u202fAM', locale='en_US')
++    datetime.time(0, 30)
+ 
+     :param string: the string containing the time
+     :param locale: a `Locale` object or a locale identifier. Defaults to the system time locale.
+@@ -1467,44 +1685,139 @@ def parse_time(
+                    (see ``get_time_format``)
+     :return: the parsed time
+     :rtype: `time`
++    :raise ParseError: if the string can not be parsed as a valid time
+     """
+-    numbers = re.findall(r'(\d+)', string)
+-    if not numbers:
++    if not isinstance(string, str):
++        raise ParseError(f"Expected a string, got {string!r}")
++    string = string.strip()
++    if not _get_numbers(string):
+         raise ParseError("No numbers were found in input")
+ 
++    locale = Locale.parse(locale or LC_TIME)
+     # TODO: try ISO format first?
+     if format in ('full', 'long', 'medium', 'short'):
+         fmt = get_time_format(format=format, locale=locale)
+     else:
+         fmt = parse_pattern(format)
+-    format_str = fmt.pattern.lower()
+-    hour_idx = format_str.find('h')
+-    if hour_idx < 0:
+-        hour_idx = format_str.index('k')
+-    min_idx = format_str.index('m')
+-    # format might not contain seconds
+-    if (sec_idx := format_str.find('s')) < 0:
+-        sec_idx = math.inf
+-
+-    indexes = sorted([(hour_idx, 'H'), (min_idx, 'M'), (sec_idx, 'S')])
+-    indexes = {item[1]: idx for idx, item in enumerate(indexes)}
+-
+-    # TODO: support time zones
+-
+-    # Check if the format specifies a period to be used;
+-    # if it does, look for 'pm' to figure out an offset.
+-    hour_offset = 0
+-    if 'a' in format_str and 'pm' in string.lower():
+-        hour_offset = 12
+-
+-    # Parse up to three numbers from the string.
+-    minute = second = 0
+-    hour = int(numbers[indexes['H']]) + hour_offset
+-    if len(numbers) > 1:
+-        minute = int(numbers[indexes['M']])
+-        if len(numbers) > 2:
+-            second = int(numbers[indexes['S']])
+-    return datetime.time(hour, minute, second)
++
++    positions: dict[str, float] = {'H': math.inf, 'M': math.inf, 'S': math.inf, 'F': math.inf}
++    hour_char = ''
++    has_period = False
++    period_chars = set()
++    fields = _pattern_field_order(fmt.pattern)
++    for index, (char, num) in enumerate(fields):
++        if char in 'hHkK' and positions['H'] == math.inf:
++            positions['H'] = index
++            hour_char = char
++        elif char == 'm' and positions['M'] == math.inf:
++            positions['M'] = index
++        elif char == 's' and positions['S'] == math.inf:
++            positions['S'] = index
++        elif char == 'S' and positions['F'] == math.inf:
++            positions['F'] = index
++        elif char in 'abB':
++            has_period = True
++            period_chars.add(char)
++    if positions['H'] == math.inf:
++        # Fall back to looking for the field letters anywhere in the pattern.
++        format_str = fmt.pattern.lower()
++        hour_idx = format_str.find('h')
++        hour_char = 'h'
++        if hour_idx < 0:
++            hour_idx = format_str.find('k')
++            hour_char = 'k'
++        if hour_idx < 0:
++            raise ParseError(f"Unable to parse times using the pattern {fmt.pattern!r}")
++        min_idx = format_str.find('m')
++        sec_idx = format_str.find('s')
++        positions = {
++            'H': hour_idx,
++            'M': min_idx if min_idx >= 0 else math.inf,
++            'S': sec_idx if sec_idx >= 0 else math.inf,
++            'F': math.inf,
++        }
++        has_period = 'a' in format_str
++
++    # Find the day period (AM/PM, or a flexible day period such as
++    # "in the evening"), if the format uses one.
++    period = None
++    if has_period or hour_char in 'hK':
++        period_names = list(_iter_period_names(locale))
++        if not period_chars - {'a'}:
++            # Only AM/PM markers are used
++            period_names = [(key, name) for key, name in period_names if key in ('am', 'pm')]
++        found = _find_name(string, period_names)
++        if found is None:
++            found = _find_name(
++                string,
++                [('am', 'am'), ('pm', 'pm'), ('am', 'a.m.'), ('pm', 'p.m.')],
++            )
++        if found is not None:
++            period = str(found[0])
++            string = f"{string[:found[1]]} {string[found[2]:]}"
++    string = _remove_text_fields(string, fields, locale)
++
++    numbers = _get_numbers(string)
++    ranks = _field_ranks(positions)
++
++    def _get(key: str) -> str | None:
++        rank = ranks.get(key)
++        if rank is None or rank >= len(numbers):
++            return None
++        return numbers[rank]
++
++    hour_str = _get('H')
++    if hour_str is None:
++        raise ParseError(f"Unable to parse time from {string!r}")
++    hour = int(hour_str)
++    minute = int(_get('M') or 0)
++    second = int(_get('S') or 0)
++    fraction = _get('F')
++    microsecond = int(fraction[:6].ljust(6, '0')) if fraction else 0
++
++    if hour_char == 'k' and hour == 24:
++        hour = 0
++    if period is not None and hour <= 12:
++        if period == 'am':
++            hour = hour % 12
++        elif period == 'pm':
++            hour = hour % 12 + 12
++        else:
++            # A flexible day period: pick the reading of the hour that falls
++            # within the period.
++            candidates = [hour % 12, hour % 12 + 12]
++            for candidate in candidates:
++                try:
++                    candidate_time = datetime.time(candidate, min(minute, 59))
++                except ValueError:
++                    continue
++                if get_period_id(candidate_time, locale=locale) == period:
++                    hour = candidate
++                    break
++            else:
++                # The hour lies just outside the period (e.g. "9 in the evening"
++                # where the evening ends at 21:00); pick the closest reading.
++                rules = locale.day_period_rules.get(None, {}).get(period, [])
++                bounds = [
++                    value
++                    for rule in rules
++                    for key, value in rule.items()
++                    if key in ('at', 'from', 'before', 'to')
++                ]
++
++                def _distance(candidate: int) -> int:
++                    seconds = candidate * 3600 + minute * 60
++                    return min(
++                        (min(abs(seconds - b), 86400 - abs(seconds - b)) for b in bounds),
++                        default=0,
++                    )
++
++                hour = min(candidates, key=_distance)
++
++    try:
++        return datetime.time(hour, minute, second, microsecond)
++    except (ValueError, OverflowError) as e:
++        raise ParseError(f"Invalid time: {e}") from e
+ 
+ 
+ class DateTimePattern:
+@@ -1552,7 +1865,7 @@ class DateTimeFormat:
+         num = len(name)
+         if char == 'G':
+             return self.format_era(char, num)
+-        elif char in ('y', 'Y', 'u'):
++        elif char in ('y', 'Y', 'u', 'r'):
+             return self.format_year(char, num)
+         elif char in ('Q', 'q'):
+             return self.format_quarter(char, num)
+@@ -1599,22 +1912,44 @@ class DateTimeFormat:
+         else:
+             raise KeyError(f"Unsupported date/time field {char!r}")
+ 
+-    def extract(self, char: str) -> int:
++    def extract(self, char: str) -> int | str:
+         char = str(char)[0]
+-        if char == 'y':
++        if char == 'G':
++            return int(self.value.year >= 0)
++        elif char in ('y', 'u', 'r'):
+             return self.value.year
+-        elif char == 'M':
++        elif char == 'Y':
++            return self._get_week_year_and_week()[0]
++        elif char in ('Q', 'q'):
++            return (self.value.month - 1) // 3 + 1
++        elif char in ('M', 'L'):
+             return self.value.month
++        elif char == 'w':
++            return self.get_week_of_year()
+         elif char == 'd':
+             return self.value.day
++        elif char == 'D':
++            return self.get_day_of_year()
++        elif char in ('E', 'e', 'c'):
++            return self.value.weekday()
+         elif char == 'H':
+             return self.value.hour
+         elif char == 'h':
+             return self.value.hour % 12 or 12
++        elif char == 'K':
++            return self.value.hour % 12
++        elif char == 'k':
++            return self.value.hour or 24
+         elif char == 'm':
+             return self.value.minute
++        elif char == 's':
++            return self.value.second
++        elif char == 'S':
++            return self.value.microsecond
+         elif char == 'a':
+             return int(self.value.hour >= 12)  # 0 for am, 1 for pm
++        elif char in ('b', 'B'):
++            return get_period_id(self.value, locale=self.locale)
+         else:
+             raise NotImplementedError(
+                 f"Not implemented: extracting {char!r} from {self.value!r}",
+@@ -1627,14 +1962,12 @@ class DateTimeFormat:
+ 
+     def format_year(self, char: str, num: int) -> str:
+         value = self.value.year
+-        if char.isupper():
+-            month = self.value.month
+-            if month == 1 and self.value.day < 7 and self.get_week_of_year() >= 52:
+-                value -= 1
+-            elif month == 12 and self.value.day > 25 and self.get_week_of_year() <= 2:
+-                value += 1
++        if char == 'Y':
++            value = self._get_week_year_and_week()[0]
+         year = self.format(value, num)
+-        if num == 2:
++        if num == 2 and char in ('y', 'Y'):
++            # For two letters, the year is truncated to two digits; the
++            # extended year ("u") and related Gregorian year ("r") are not.
+             year = year[-2:]
+         return year
+ 
+@@ -1780,11 +2113,14 @@ class DateTimeFormat:
+     def format_frac_seconds(self, num: int) -> str:
+         """ Return fractional seconds.
+ 
+-        Rounds the time's microseconds to the precision given by the number \
+-        of digits passed in.
++        Truncates the time's microseconds to the precision given by the number \
++        of digits passed in (like other time fields, fractional seconds are
++        truncated, not rounded).
+         """
+-        value = self.value.microsecond / 1000000
+-        return self.format(round(value, num) * 10**num, num)
++        digits = f"{getattr(self.value, 'microsecond', 0):06d}"
++        if num <= len(digits):
++            return digits[:num]
++        return digits + '0' * (num - len(digits))
+ 
+     def format_milliseconds_in_day(self, num):
+         msecs = (
+@@ -1809,12 +2145,12 @@ class DateTimeFormat:
+             return get_timezone_name(value, width, locale=self.locale)
+         elif char == 'Z':
+             if num == 5:
+-                return get_timezone_gmt(value, width, locale=self.locale, return_z=True)
++                return _format_iso8601_offset(value, extended=True, return_z=True, with_seconds=True)
+             return get_timezone_gmt(value, width, locale=self.locale)
+         elif char == 'O':
+             if num == 4:
+                 return get_timezone_gmt(value, width, locale=self.locale)
+-        # TODO: To add support for O:1
++            return _format_localized_gmt_short(value, locale=self.locale)
+         elif char == 'v':
+             return get_timezone_name(value.tzinfo, width, locale=self.locale)
+         elif char == 'V':
+@@ -1827,13 +2163,17 @@ class DateTimeFormat:
+             return get_timezone_location(value.tzinfo, locale=self.locale)
+         elif char in 'Xx':
+             return_z = char == 'X'
++            if num in (4, 5):
++                # The four- and five-letter forms include optional seconds.
++                return _format_iso8601_offset(value, extended=(num == 5), return_z=return_z, with_seconds=True)
+             if num == 1:
+                 width = 'iso8601_short'
+-            elif num in (2, 4):
++            elif num == 2:
+                 width = 'short'
+-            elif num in (3, 5):
++            elif num == 3:
+                 width = 'iso8601'
+             return get_timezone_gmt(value, width=width, locale=self.locale, return_z=return_z)  # fmt: skip
++        raise KeyError(f"Unsupported time zone field {char * num!r}")
+ 
+     def format(self, value: SupportsInt, length: int) -> str:
+         return '%0*d' % (length, value)
+@@ -1843,21 +2183,33 @@ class DateTimeFormat:
+             date = self.value
+         return (date - date.replace(month=1, day=1)).days + 1
+ 
++    def _first_week_start(self, year: int) -> datetime.date:
++        """Return the first day of week 1 of the given (week-based) year."""
++        jan1 = datetime.date(year, 1, 1)
++        offset = (jan1.weekday() - self.locale.first_week_day) % 7
++        start = jan1 - datetime.timedelta(days=offset)
++        if 7 - offset < self.locale.min_week_days:
++            start += datetime.timedelta(days=7)
++        return start
++
++    def _get_week_year_and_week(self) -> tuple[int, int]:
++        """Return the week-based year and the week of that year."""
++        date = self.value
++        if isinstance(date, datetime.datetime):
++            date = date.date()
++        week_start = date - datetime.timedelta(days=(date.weekday() - self.locale.first_week_day) % 7)
++        for year in (date.year + 1, date.year, date.year - 1):
++            try:
++                first = self._first_week_start(year)
++            except (ValueError, OverflowError):  # out of the supported date range
++                continue
++            if week_start >= first:
++                return year, (week_start - first).days // 7 + 1
++        return date.year, 1  # pragma: no cover
++
+     def get_week_of_year(self) -> int:
+         """Return the week of the year."""
+-        day_of_year = self.get_day_of_year(self.value)
+-        week = self.get_week_number(day_of_year)
+-        if week == 0:
+-            date = datetime.date(self.value.year - 1, 12, 31)
+-            week = self.get_week_number(self.get_day_of_year(date), date.weekday())
+-        elif week > 52:
+-            weekday = datetime.date(self.value.year + 1, 1, 1).weekday()
+-            if (
+-                self.get_week_number(1, weekday) == 1
+-                and 32 - (weekday - self.locale.first_week_day) % 7 <= self.value.day
+-            ):
+-                week = 1
+-        return week
++        return self._get_week_year_and_week()[1]
+ 
+     def get_week_of_month(self) -> int:
+         """Return the week of the month."""
+@@ -1895,7 +2247,7 @@ class DateTimeFormat:
+ 
+ PATTERN_CHARS: dict[str, list[int] | None] = {
+     'G': [1, 2, 3, 4, 5],                                               # era
+-    'y': None, 'Y': None, 'u': None,                                    # year
++    'y': None, 'Y': None, 'u': None, 'r': None,                         # year
+     'Q': [1, 2, 3, 4, 5], 'q': [1, 2, 3, 4, 5],                         # quarter
+     'M': [1, 2, 3, 4, 5], 'L': [1, 2, 3, 4, 5],                         # month
+     'w': [1, 2], 'W': [1],                                              # week
+@@ -1912,7 +2264,7 @@ PATTERN_CHARS: dict[str, list[int] | None] = {
+ #: The pattern characters declared in the Date Field Symbol Table
+ #: (https://www.unicode.org/reports/tr35/tr35-dates.html#Date_Field_Symbol_Table)
+ #: in order of decreasing magnitude.
+-PATTERN_CHAR_ORDER = "GyYuUQqMLlwWdDFgEecabBChHKkjJmsSAzZOvVXx"
++PATTERN_CHAR_ORDER = "GyYuUrQqMLlwWdDFgEecabBChHKkjJmsSAzZOvVXx"
+ 
+ 
+ def parse_pattern(pattern: str | DateTimePattern) -> DateTimePattern:
+diff --git a/babel/localedata.py b/babel/localedata.py
+index 45b822c..5308e90 100644
+--- a/babel/localedata.py
++++ b/babel/localedata.py
+@@ -301,12 +301,16 @@ class LocaleDataDict(abc.MutableMapping):
+         if val is not _sentinel:
+             return val
+         orig = val = self._data[key]
+-        if isinstance(val, Alias):  # resolve an alias
+-            val = val.resolve(self.base)
+-        if isinstance(val, tuple):  # Merge a partial dict with an alias
+-            alias, others = val
+-            val = alias.resolve(self.base).copy()
+-            merge(val, others)
++        try:
++            if isinstance(val, Alias):  # resolve an alias
++                val = val.resolve(self.base)
++            if isinstance(val, tuple):  # Merge a partial dict with an alias
++                alias, others = val
++                val = alias.resolve(self.base).copy()
++                merge(val, others)
++        except KeyError as exc:
++            # The alias points to missing data; report the key asked for.
++            raise KeyError(key) from exc
+         if isinstance(val, dict):  # Return a nested alias-resolving dict
+             val = LocaleDataDict(val, base=self.base)
+         if val is not orig:
+diff --git a/babel/messages/catalog.py b/babel/messages/catalog.py
+index be6d13b..237697b 100644
+--- a/babel/messages/catalog.py
++++ b/babel/messages/catalog.py
+@@ -10,6 +10,7 @@ Data structures for message catalogs.
+ 
+ from __future__ import annotations
+ 
++import codecs
+ import datetime
+ import re
+ from collections import defaultdict
+@@ -104,15 +105,28 @@ def _has_python_brace_format(string: str) -> bool:
+ 
+ 
+ def _parse_datetime_header(value: str) -> datetime.datetime:
+-    match = re.match(r'^(?P<datetime>.*?)(?P<tzoffset>[+-]\d{4})?$', value)
+-
+-    dt = datetime.datetime.strptime(match.group('datetime'), '%Y-%m-%d %H:%M')
++    match = re.match(
++        r'^\s*(?P<datetime>.*?)\s*(?P<tzoffset>[+-]\d{2}(?::?\d{2})?)?\s*$',
++        value,
++    )
++    if not match:  # pragma: no cover  # the pattern matches any string
++        raise ValueError(f"Invalid date header: {value!r}")
++
++    dt_string = match.group('datetime')
++    for fmt in ('%Y-%m-%d %H:%M', '%Y-%m-%d %H:%M:%S', '%Y-%m-%dT%H:%M', '%Y-%m-%dT%H:%M:%S', '%Y-%m-%d'):
++        try:
++            dt = datetime.datetime.strptime(dt_string, fmt)
++            break
++        except ValueError:
++            continue
++    else:
++        raise ValueError(f"Invalid date header: {value!r}")
+ 
+     # Separate the offset into a sign component, hours, and # minutes
+     tzoffset = match.group('tzoffset')
+     if tzoffset is not None:
+-        plus_minus_s, rest = tzoffset[0], tzoffset[1:]
+-        hours_offset_s, mins_offset_s = rest[:2], rest[2:]
++        plus_minus_s, rest = tzoffset[0], tzoffset[1:].replace(':', '')
++        hours_offset_s, mins_offset_s = rest[:2], rest[2:] or '0'
+ 
+         # Make them all integers
+         plus_minus = int(f"{plus_minus_s}1")
+@@ -196,39 +210,61 @@ class Message:
+     def __repr__(self) -> str:
+         return f"<{type(self).__name__} {self.id!r} (flags: {list(self.flags)!r})>"
+ 
++    def _sort_key(self) -> tuple[str, bool, str]:
++        msgid = self.id[0] if self.pluralizable else self.id
++        if not isinstance(msgid, str):
++            msgid = str(msgid)
++        # A message without context is distinct from (and sorts before) one
++        # with an empty context, as in gettext.
++        return msgid, self.context is not None, self.context or ''
++
+     def __cmp__(self, other: object) -> int:
+         """Compare Messages, taking into account plural ids"""
+-
+-        def values_to_compare(obj):
+-            if isinstance(obj, Message) and obj.pluralizable:
+-                return obj.id[0], obj.context or ''
+-            return obj.id, obj.context or ''
+-
+-        return _cmp(values_to_compare(self), values_to_compare(other))
++        if not isinstance(other, Message):
++            raise TypeError(
++                f"Cannot compare {type(self).__name__} with {type(other).__name__}",
++            )
++        return _cmp(self._sort_key(), other._sort_key())
+ 
+     def __gt__(self, other: object) -> bool:
+-        return self.__cmp__(other) > 0
++        if not isinstance(other, Message):
++            return NotImplemented
++        return self._sort_key() > other._sort_key()
+ 
+     def __lt__(self, other: object) -> bool:
+-        return self.__cmp__(other) < 0
++        if not isinstance(other, Message):
++            return NotImplemented
++        return self._sort_key() < other._sort_key()
+ 
+     def __ge__(self, other: object) -> bool:
+-        return self.__cmp__(other) >= 0
++        if not isinstance(other, Message):
++            return NotImplemented
++        return self._sort_key() >= other._sort_key()
+ 
+     def __le__(self, other: object) -> bool:
+-        return self.__cmp__(other) <= 0
++        if not isinstance(other, Message):
++            return NotImplemented
++        return self._sort_key() <= other._sort_key()
+ 
+     def __eq__(self, other: object) -> bool:
+-        return self.__cmp__(other) == 0
++        if not isinstance(other, Message):
++            return NotImplemented
++        return self._sort_key() == other._sort_key()
+ 
+     def __ne__(self, other: object) -> bool:
+-        return self.__cmp__(other) != 0
++        if not isinstance(other, Message):
++            return NotImplemented
++        return self._sort_key() != other._sort_key()
++
++    def __hash__(self) -> int:
++        return hash(self._sort_key())
+ 
+     def is_identical(self, other: Message) -> bool:
+         """Checks whether messages are identical, taking into account all
+         properties.
+         """
+-        assert isinstance(other, Message)
++        if not isinstance(other, Message):
++            return False
+         return self.__dict__ == other.__dict__
+ 
+     def clone(self) -> Message:
+@@ -541,10 +577,17 @@ class Catalog:
+         if self.locale_identifier and 'LANGUAGE' in language_team:
+             language_team = language_team.replace('LANGUAGE', str(self.locale_identifier))
+ 
++        if isinstance(self.creation_date, (datetime.datetime, datetime.time, int, float)):
++            creation_date = format_datetime(self.creation_date, 'yyyy-MM-dd HH:mmZ', locale='en')
++        else:
++            creation_date = str(self.creation_date)
++
++        project_id_version = ' '.join(part for part in (self.project, self.version) if part)
++
+         headers: list[tuple[str, str]] = [
+-            ("Project-Id-Version", f"{self.project} {self.version}"),
++            ("Project-Id-Version", project_id_version),
+             ('Report-Msgid-Bugs-To', self.msgid_bugs_address),
+-            ('POT-Creation-Date', format_datetime(self.creation_date, 'yyyy-MM-dd HH:mmZ', locale='en')),
++            ('POT-Creation-Date', creation_date),
+             ('PO-Revision-Date', revision_date),
+             ('Last-Translator', self.last_translator),
+         ]  # fmt: skip
+@@ -580,23 +623,48 @@ class Catalog:
+                 # if the header's value is an empty string, which is what
+                 # some tools generate (instead of eliding the empty Language
+                 # header altogether).
+-                self._set_locale(value or None)
++                try:
++                    self._set_locale(value.strip() or None)
++                except ValueError:  # not a valid locale identifier
++                    self._locale_identifier = value.strip()
++                    self._locale = None
+             elif name == 'language-team':
+                 self.language_team = value
+             elif name == 'content-type':
+                 params = parse_separated_header(value)
+                 if 'charset' in params:
+-                    self.charset = params['charset'].lower()
++                    charset = params['charset'].lower()
++                    try:
++                        codecs.lookup(charset)
++                    except LookupError:
++                        # e.g. the "CHARSET" placeholder of PO templates
++                        pass
++                    else:
++                        self.charset = charset
+             elif name == 'plural-forms':
+                 params = parse_separated_header(f" ;{value}")
+-                self._num_plurals = int(params.get('nplurals', 2))
++                try:
++                    num_plurals = int(params.get('nplurals', 2))
++                except (TypeError, ValueError):
++                    # e.g. the "nplurals=INTEGER; plural=EXPRESSION;"
++                    # placeholder of PO templates
++                    continue
++                if num_plurals < 1:
++                    continue
++                self._num_plurals = num_plurals
+                 self._plural_expr = params.get('plural', '(n != 1)')
+             elif name == 'pot-creation-date':
+-                self.creation_date = _parse_datetime_header(value)
++                try:
++                    self.creation_date = _parse_datetime_header(value)
++                except ValueError:
++                    # e.g. a "YEAR-MO-DA HO:MI+ZONE" placeholder; keep it as-is
++                    self.creation_date = value
+             elif name == 'po-revision-date':
+                 # Keep the value if it's not the default one
+-                if 'YEAR' not in value:
++                try:
+                     self.revision_date = _parse_datetime_header(value)
++                except ValueError:
++                    self.revision_date = value
+ 
+     @property
+     def mime_headers(self) -> list[tuple[str, str]]:
+@@ -1083,10 +1151,13 @@ class Catalog:
+         """Checks if catalogs are identical, taking into account messages and
+         headers.
+         """
+-        assert isinstance(other, Catalog)
++        if not isinstance(other, Catalog):
++            return False
+         for key in self._messages.keys() | other._messages.keys():
+-            message_1 = self.get(key)
+-            message_2 = other.get(key)
++            # Look the messages up by their keys directly, as a key may be a
++            # ``(msgid, msgctxt)`` tuple for messages with a context.
++            message_1 = self._messages.get(key)
++            message_2 = other._messages.get(key)
+             if message_1 is None or message_2 is None or not message_1.is_identical(message_2):
+                 return False
+         return dict(self.mime_headers) == dict(other.mime_headers)
+diff --git a/babel/messages/extract.py b/babel/messages/extract.py
+index 6c53410..0b2c9fb 100644
+--- a/babel/messages/extract.py
++++ b/babel/messages/extract.py
+@@ -19,6 +19,7 @@ The main entry points into the extraction functionality are the functions
+ from __future__ import annotations
+ 
+ import ast
++import codecs
+ import io
+ import os
+ import sys
+@@ -575,7 +576,13 @@ def extract_python(
+ 
+     encoding = parse_encoding(fileobj) or options.get('encoding', 'UTF-8')
+     future_flags = parse_future_flags(fileobj, encoding)
+-    next_line = lambda: fileobj.readline().decode(encoding)
++    source = fileobj.read()
++    if source.startswith(codecs.BOM_UTF8) and codecs.lookup(encoding).name == 'utf-8':
++        source = source[len(codecs.BOM_UTF8):]
++    # Python reads source code with universal newlines: "\r\n" and "\r" both
++    # end a line (other characters, e.g. form feeds, do not).
++    text = source.decode(encoding).replace('\r\n', '\n').replace('\r', '\n')
++    next_line = io.StringIO(text, newline='\n').readline
+ 
+     tokens = generate_tokens(next_line)
+ 
+@@ -617,7 +624,7 @@ def extract_python(
+             nested = tok == NAME and value in keywords
+             if (tok == OP and value == ')') or nested:
+                 if buf:
+-                    messages.append(''.join(buf))
++                    messages.append(_join_string_parts(buf))
+                     del buf[:]
+                 else:
+                     messages.append(None)
+@@ -648,12 +655,18 @@ def extract_python(
+                     funcname = value
+             elif tok == STRING:
+                 val = _parse_python_string(value, encoding, future_flags)
+-                if val is not None:
++                if isinstance(val, str):
+                     if not message_lineno:
+                         message_lineno = lineno
+                     buf.append(val)
+-                else:  # a dynamic f-string; before 3.12 it is a single STRING token
++                elif val is None:  # a dynamic f-string; before 3.12 it is a single STRING token
+                     _warn_skipped_fstring(fileobj, lineno)
++                else:
++                    # Not a text literal (e.g. a bytes literal); this argument
++                    # can't be a message.
++                    if not message_lineno:
++                        message_lineno = lineno
++                    buf.append(_NOT_TEXT)
+ 
+             # Python 3.12+, see https://peps.python.org/pep-0701/#new-tokens
+             elif tok == FSTRING_START:
+@@ -668,12 +681,12 @@ def extract_python(
+                 if current_fstring_start is not None:
+                     fstring = current_fstring_start + value
+                     val = _parse_python_string(fstring, encoding, future_flags)
+-                    if val is not None:
++                    if isinstance(val, str):
+                         buf.append(val)
+ 
+             elif tok == OP and value == ',':
+                 if buf:
+-                    messages.append(''.join(buf))
++                    messages.append(_join_string_parts(buf))
+                     del buf[:]
+                 else:
+                     messages.append(None)
+@@ -704,6 +717,16 @@ def extract_python(
+             current_fstring_start = None
+ 
+ 
++# Marker for a non-text literal (such as a bytes literal) in a call argument
++_NOT_TEXT = object()
++
++
++def _join_string_parts(parts: list) -> str | None:
++    if any(part is _NOT_TEXT for part in parts):
++        return None
++    return ''.join(parts)
++
++
+ def _warn_skipped_fstring(fileobj: _FileObj, lineno: int) -> None:
+     filename = getattr(fileobj, "name", None) or "(unknown)"
+     sys.stderr.write(
+@@ -713,7 +736,7 @@ def _warn_skipped_fstring(fileobj: _FileObj, lineno: int) -> None:
+     )
+ 
+ 
+-def _parse_python_string(value: str, encoding: str, future_flags: int) -> str | None:
++def _parse_python_string(value: str, encoding: str, future_flags: int) -> str | bytes | None:
+     # Unwrap quotes in a safe manner, maintaining the string's encoding
+     # https://sourceforge.net/tracker/?func=detail&atid=355470&aid=617979&group_id=5470
+     code = compile(
+@@ -775,6 +798,22 @@ def extract_javascript(
+         dotted=dotted,
+         lineno=lineno,
+     ):
++        if (
++            token.type == 'template_string'
++            and funcname
++            and options.get('parse_template_string', True)
++            and _has_template_substitutions(token.value)
++        ):
++            # Translation calls may appear in the substitutions of a template
++            # literal that is itself an argument of a translation call.
++            yield from parse_template_string(
++                token.value,
++                keywords,
++                comment_tags,
++                options,
++                token.lineno,
++            )
++
+         if (  # Turn keyword`foo` expressions into keyword("foo") calls:
+             # have a keyword...
+             funcname
+@@ -784,12 +823,16 @@ def extract_javascript(
+             and token.type == 'template_string'
+         ):
+             message_lineno = token.lineno
+-            messages = [_unquote_string(token.value)]
++            if _has_template_substitutions(token.value):
++                # A template with substitutions is not a text literal.
++                messages = [None]
++            else:
++                messages = [_unquote_string(token.value)]
+             call_stack = 0
+             token = Token('operator', ')', token.lineno)
+ 
+         if (
+-            options.get('parse_template_string')
++            options.get('parse_template_string', True)
+             and not funcname
+             and token.type == 'template_string'
+         ):
+@@ -862,8 +905,15 @@ def extract_javascript(
+                 call_stack = -1
+ 
+             elif token.type in ('string', 'template_string'):
+-                new_value = _unquote_string(token.value)
+-                if concatenate_next:
++                if token.type == 'template_string' and _has_template_substitutions(token.value):
++                    # Not a text literal: the argument can't be a message.
++                    new_value = None
++                else:
++                    new_value = _unquote_string(token.value)
++                if new_value is None:
++                    last_argument = None
++                    concatenate_next = False
++                elif concatenate_next:
+                     last_argument = (last_argument or '') + new_value
+                     concatenate_next = False
+                 else:
+@@ -901,6 +951,22 @@ def extract_javascript(
+         last_token = token
+ 
+ 
++def _has_template_substitutions(template_string: str) -> bool:
++    """Return whether a JavaScript template literal (including its backticks)
++    contains ``${...}`` substitutions."""
++    pos = 1
++    end = len(template_string) - 1
++    while pos < end:
++        char = template_string[pos]
++        if char == '\\':
++            pos += 2
++            continue
++        if char == '$' and template_string[pos + 1 : pos + 2] == '{':
++            return True
++        pos += 1
++    return False
++
++
+ def parse_template_string(
+     template_string: str,
+     keywords: Mapping[str, _Keyword],
+diff --git a/babel/messages/jslexer.py b/babel/messages/jslexer.py
+index 57d41f2..daec911 100644
+--- a/babel/messages/jslexer.py
++++ b/babel/messages/jslexer.py
+@@ -23,15 +23,18 @@ operators: list[str] = sorted([
+     '[', ']', '{', '}', '!', '--', '++', '~', ',', ';', '.', ':',
+ ], key=len, reverse=True)  # fmt: skip
+ 
+-escapes: dict[str, str] = {'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t'}
++escapes: dict[str, str] = {'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', 'v': '\v'}
+ 
+ name_re = re.compile(r'[\w$_][\w\d$_]*', re.UNICODE)
+ dotted_name_re = re.compile(r'[\w$_][\w\d$_.]*[\w\d$_.]', re.UNICODE)
+ division_re = re.compile(r'/=?')
+ regex_re = re.compile(r'/(?:[^/\\]*(?:\\.[^/\\]*)*)/[a-zA-Z]*', re.DOTALL)
+-line_re = re.compile(r'(\r\n|\n|\r)')
++# JavaScript line terminators: LF, CR (optionally followed by LF), LS and PS
++line_re = re.compile('(\r\n|\n|\r|\u2028|\u2029)')
+ line_join_re = re.compile(r'\\' + line_re.pattern)
+ uni_escape_re = re.compile(r'[a-fA-F0-9]{1,4}')
++uni_codepoint_escape_re = re.compile(r'\{([a-fA-F0-9]+)\}')
++octal_escape_re = re.compile(r'[0-3][0-7]{0,2}|[4-7][0-7]?')
+ hex_escape_re = re.compile(r'[a-fA-F0-9]{1,2}')
+ 
+ 
+@@ -43,8 +46,8 @@ class Token(NamedTuple):
+ 
+ _rules: list[tuple[str | None, re.Pattern[str]]] = [
+     (None, re.compile(r'\s+', re.UNICODE)),
+-    (None, re.compile(r'<!--.*')),
+-    ('linecomment', re.compile(r'//.*')),
++    (None, re.compile('<!--[^\r\n\u2028\u2029]*')),
++    ('linecomment', re.compile('//[^\r\n\u2028\u2029]*')),
+     ('multilinecomment', re.compile(r'/\*.*?\*/', re.UNICODE | re.DOTALL)),
+     ('dotted_name', dotted_name_re),
+     ('name', name_re),
+@@ -104,7 +107,14 @@ def _unquote_string(string: str) -> str:
+     assert string and string[0] == string[-1] and string[0] in '"\'`', (
+         'string provided is not properly delimited'
+     )
+-    string = line_join_re.sub('\\1', string[1:-1])
++    is_template = string[0] == '`'
++    string = string[1:-1]
++    # A line continuation (a backslash followed by a line terminator)
++    # contributes nothing to the string value.
++    string = line_join_re.sub('', string)
++    if is_template:
++        # In template literals, CR LF and CR are normalized to LF.
++        string = string.replace('\r\n', '\n').replace('\r', '\n')
+     result: list[str] = []
+     add = result.append
+     pos = 0
+@@ -112,7 +122,7 @@ def _unquote_string(string: str) -> str:
+     while True:
+         # scan for the next escape
+         escape_pos = string.find('\\', pos)
+-        if escape_pos < 0:
++        if escape_pos < 0 or escape_pos + 1 >= len(string):
+             break
+         add(string[pos:escape_pos])
+ 
+@@ -121,22 +131,37 @@ def _unquote_string(string: str) -> str:
+         if next_char in escapes:
+             add(escapes[next_char])
+ 
+-        # unicode escapes.  trie to consume up to four characters of
+-        # hexadecimal characters and try to interpret them as unicode
+-        # character point.  If there is no such character point, put
+-        # all the consumed characters into the string.
+-        elif next_char in 'uU':
++        # unicode escapes: either \u{X...} (a code point) or \uXXXX (a UTF-16
++        # code unit; surrogate pairs are combined).  If the escape is
++        # malformed, put all the consumed characters into the string.
++        elif next_char == 'u':
++            braced = uni_codepoint_escape_re.match(string, escape_pos + 2)
++            if braced is not None:
++                code_point = int(braced.group(1), 16)
++                if code_point <= 0x10FFFF:
++                    add(chr(code_point))
++                else:
++                    add(next_char + braced.group())
++                pos = braced.end()
++                continue
+             escaped = uni_escape_re.match(string, escape_pos + 2)
+             if escaped is not None:
+                 escaped_value = escaped.group()
+                 if len(escaped_value) == 4:
+-                    try:
+-                        add(chr(int(escaped_value, 16)))
+-                    except ValueError:
+-                        pass
+-                    else:
+-                        pos = escape_pos + 6
+-                        continue
++                    code_unit = int(escaped_value, 16)
++                    pos = escape_pos + 6
++                    if 0xD800 <= code_unit <= 0xDBFF:
++                        # high surrogate; combine with a following low surrogate
++                        if string.startswith('\\u', pos):
++                            low = uni_escape_re.match(string, pos + 2)
++                            if low is not None and len(low.group()) == 4:
++                                low_unit = int(low.group(), 16)
++                                if 0xDC00 <= low_unit <= 0xDFFF:
++                                    add(chr(0x10000 + ((code_unit - 0xD800) << 10) + (low_unit - 0xDC00)))
++                                    pos += 6
++                                    continue
++                    add(chr(code_unit))
++                    continue
+                 add(next_char + escaped_value)
+                 pos = escaped.end()
+                 continue
+@@ -144,7 +169,7 @@ def _unquote_string(string: str) -> str:
+                 add(next_char)
+ 
+         # hex escapes. conversion from 2-digits hex to char is infallible
+-        elif next_char in 'xX':
++        elif next_char == 'x':
+             escaped = hex_escape_re.match(string, escape_pos + 2)
+             if escaped is not None:
+                 escaped_value = escaped.group()
+@@ -154,6 +179,21 @@ def _unquote_string(string: str) -> str:
+             else:
+                 add(next_char)
+ 
++        # \0 (not followed by a decimal digit) is the NUL character; other
++        # digits are legacy octal escapes (in non-template strings).
++        elif next_char in '01234567':
++            following = string[escape_pos + 2 : escape_pos + 3]
++            if next_char == '0' and not following.isdigit():
++                add('\0')
++            elif is_template:
++                add(next_char)
++            else:
++                escaped = octal_escape_re.match(string, escape_pos + 1)
++                assert escaped is not None
++                add(chr(int(escaped.group(), 8)))
++                pos = escaped.end()
++                continue
++
+         # bogus escape.  Just remove the backslash.
+         else:
+             add(next_char)
+diff --git a/babel/messages/pofile.py b/babel/messages/pofile.py
+index c8b7cc8..d1bec00 100644
+--- a/babel/messages/pofile.py
++++ b/babel/messages/pofile.py
+@@ -26,7 +26,7 @@ if TYPE_CHECKING:
+     from _typeshed import SupportsWrite
+ 
+ 
+-_unescape_re = re.compile(r'\\([\\abfnrtv"])')
++_unescape_re = re.compile(r'\\([\\abfnrtv"?\']|[0-7]{1,3}|x[0-9a-fA-F]+|.)', re.DOTALL)
+ _unescape_map = {'a': '\a', 'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', 'v': '\v'}
+ 
+ CONFLICT_MARKER = "#-#-#-#-#"
+@@ -45,7 +45,12 @@ def unescape(string: str) -> str:
+ 
+     def replace_escapes(match):
+         m = match.group(1)
+-        # m is a letter of a C escape, or \ or "
++        if m[0] in '01234567':  # octal escape
++            return chr(int(m, 8))
++        if m[0] == 'x' and len(m) > 1:  # hexadecimal escape
++            return chr(int(m[1:], 16))
++        # m is a letter of a C escape, or \ or " (or an unknown escape,
++        # which stands for the character itself)
+         return _unescape_map.get(m, m)
+ 
+     if "\\" not in string:  # Fast path: there's nothing to unescape
+@@ -185,6 +190,8 @@ class PoFileParser:
+         self.in_msgid = False
+         self.in_msgstr = False
+         self.in_msgctxt = False
++        self.previous = []
++        self.in_previous = False
+ 
+     def _add_message(self) -> None:
+         """
+@@ -208,6 +215,11 @@ class PoFileParser:
+             msgid = self.messages[0].denormalize()
+             string = self.translations[0][1].denormalize()
+         msgctxt = self.context.denormalize() if self.context else None
++        previous_id = [
++            value.denormalize()
++            for keyword, value in self.previous
++            if keyword in ('msgid', 'msgid_plural')
++        ]
+         message = Message(
+             msgid,
+             string,
+@@ -215,9 +227,13 @@ class PoFileParser:
+             self.flags,
+             self.auto_comments,
+             self.user_comments,
++            previous_id=previous_id,
+             lineno=self.offset + 1,
+             context=msgctxt,
+         )
++        # Messages de-duplicate their comments; keep them exactly as read.
++        message.user_comments = list(self.user_comments)
++        message.auto_comments = list(self.auto_comments)
+         if self.obsolete:
+             if not self.ignore_obsolete:
+                 self.catalog.obsolete[self.catalog._key_for(msgid, msgctxt)] = message
+@@ -247,6 +263,9 @@ class PoFileParser:
+ 
+     def _process_keyword_line(self, lineno, line, obsolete=False) -> None:
+         keyword, _, arg = line.partition(' ')
++        if '\t' in keyword:
++            keyword, _, arg = line.partition('\t')
++        arg = arg.strip()
+ 
+         if keyword in ['msgid', 'msgctxt']:
+             self._finish_current_message()
+@@ -297,10 +316,28 @@ class PoFileParser:
+         # For performance reasons, `NormalizedString` doesn't strip internally
+         s.append(line.strip())
+ 
++    def _process_previous_line(self, lineno, line) -> None:
++        """Process a ``#|`` comment holding a previous msgctxt/msgid/msgid_plural."""
++        line = line.strip()
++        if not line:
++            return
++        if line[0] == '"':
++            if self.previous and self.in_previous:
++                self.previous[-1][1].append(line)
++            return
++        keyword, _, arg = line.partition(' ')
++        if keyword in ('msgctxt', 'msgid', 'msgid_plural'):
++            self.previous.append((keyword, _NormalizedString(arg.strip())))
++            self.in_previous = True
++
+     def _process_comment(self, line) -> None:
+         self._finish_current_message()
+ 
+         prefix = line[:2]
++        if prefix == '#|':
++            self._process_previous_line(0, line[2:])
++            return
++        self.in_previous = False
+         if prefix == '#:':
+             for location in _extract_locations(line[2:]):
+                 a, colon, b = location.rpartition(':')
+@@ -314,7 +351,9 @@ class PoFileParser:
+             return
+ 
+         if prefix == '#,':
+-            self.flags.extend(flag.strip() for flag in line[2:].lstrip().split(','))
++            self.flags.extend(
++                flag.strip() for flag in line[2:].lstrip().split(',') if flag.strip()
++            )
+             return
+ 
+         if prefix == '#.':
+@@ -325,7 +364,10 @@ class PoFileParser:
+             return
+ 
+         # These are called user comments
+-        self.user_comments.append(line[1:].strip())
++        comment = line[1:]
++        if comment[:1] == ' ':
++            comment = comment[1:]
++        self.user_comments.append(comment.rstrip())
+ 
+     def parse(self, fileobj: IO[AnyStr] | Iterable[AnyStr]) -> None:
+         """
+@@ -348,11 +390,20 @@ class PoFileParser:
+                 continue
+             if needs_decode:
+                 line = line.decode(self.catalog.charset)
++            if lineno == 0 and line[:1] == '\ufeff':  # byte order mark
++                line = line[1:].lstrip()
++                if not line:
++                    continue
+             if line[:1] == '#':
+                 if line[1:2] == '-':
+                     self._invalid_pofile(line, lineno, 'cannot parse po file with conflicts')
+ 
+-                if line[1:2] == '~':
++                if line[1:3] == '~|':
++                    # Previous msgid of an obsolete message
++                    self._finish_current_message()
++                    self._process_previous_line(lineno, line[3:])
++                elif line[1:2] == '~':
++                    self.in_previous = False
+                     self._process_message_line(lineno, line[2:].lstrip(), obsolete=True)
+                 else:
+                     try:
+@@ -360,6 +411,7 @@ class PoFileParser:
+                     except ValueError as exc:
+                         self._invalid_pofile(line, lineno, str(exc))
+             else:
++                self.in_previous = False
+                 self._process_message_line(lineno, line)
+ 
+         self._finish_current_message()
+@@ -462,7 +514,10 @@ def escape(string: str) -> str:
+     return '"%s"' % string.replace('\\', '\\\\').replace('\t', '\\t').replace(
+         '\r',
+         '\\r',
+-    ).replace('\n', '\\n').replace('"', '\\"')
++    ).replace('\n', '\\n').replace('"', '\\"').replace(
++        '\a',
++        '\\a',
++    ).replace('\b', '\\b').replace('\f', '\\f').replace('\v', '\\v')
+ 
+ 
+ def normalize(string: str, prefix: str = '', width: int = 76) -> str:
+@@ -643,9 +698,19 @@ def generate_po(
+     header_wrapper = TextWrapper(width=width, subsequent_indent="# ", break_long_words=False)
+ 
+     def _format_comment(comment, prefix=''):
+-        for line in comment_wrapper.wrap(comment):
++        lines = comment_wrapper.wrap(comment)
++        if not lines:
++            # An empty comment line is kept as such
++            yield f"#{prefix}\n"
++        for line in lines:
+             yield f"#{prefix} {line.strip()}\n"
+ 
++    def _format_previous(message, prefix='#|'):
++        keywords = ['msgid', 'msgid_plural']
++        for keyword, previous in zip(keywords, message.previous_id):
++            text = normalize(previous, prefix=f'{prefix} ', width=width)
++            yield f"{prefix} {keyword} {text}\n"
++
+     def _get_conflict_string(conflicts: list[ConflictInfo], plural_index: int | None = None) -> str:
+         parts = []
+         for conflict in conflicts:
+@@ -736,18 +801,13 @@ def generate_po(
+                 if lineno and include_lineno:
+                     location = f"{location}:{lineno:d}"
+                 locs[location] = None
+-            yield from _format_comment(' '.join(locs), prefix=':')
++            if locs:
++                yield from _format_comment(' '.join(locs), prefix=':')
+         if message.flags:
+             yield f"#{', '.join(['', *sorted(message.flags)])}\n"
+ 
+         if message.previous_id and include_previous:
+-            yield from _format_comment(
+-                f'msgid {normalize(message.previous_id[0], width=width)}',
+-                prefix='|',
+-            )
+-            if len(message.previous_id) > 1:
+-                norm_previous_id = normalize(message.previous_id[1], width=width)
+-                yield from _format_comment(f'msgid_plural {norm_previous_id}', prefix='|')
++            yield from _format_previous(message)
+ 
+         if conflicts := catalog.get_conflicts(message.id, message.context):
+             yield from _format_conflict(message, conflicts)
+@@ -762,6 +822,12 @@ def generate_po(
+         ):
+             for comment in message.user_comments:
+                 yield from _format_comment(comment)
++            for comment in message.auto_comments:
++                yield from _format_comment(comment, prefix='.')
++            if message.flags:
++                yield f"#{', '.join(['', *sorted(message.flags)])}\n"
++            if message.previous_id and include_previous:
++                yield from _format_previous(message, prefix='#~|')
+             yield from _format_message(message, prefix='#~ ')
+             yield '\n'
+ 
+diff --git a/babel/numbers.py b/babel/numbers.py
+index 094ff01..a841e2a 100644
+--- a/babel/numbers.py
++++ b/babel/numbers.py
+@@ -124,10 +124,7 @@ def get_currency_name(
+     """
+     loc = Locale.parse(locale or LC_MONETARY)
+     if count is not None:
+-        try:
+-            plural_form = loc.plural_form(count)
+-        except (OverflowError, ValueError):
+-            plural_form = 'other'
++        plural_form = _safe_plural_form(loc, count)
+         plural_names = loc._data['currency_names_plural']
+         if currency in plural_names:
+             currency_plural_names = plural_names[currency]
+@@ -138,6 +135,17 @@ def get_currency_name(
+     return loc.currencies.get(currency, currency)
+ 
+ 
++def _safe_plural_form(locale: Locale, count: Any) -> str:
++    """Return the plural form for `count`, falling back to "other" for values
++    that have no plural category (such as infinity or NaN)."""
++    try:
++        if isinstance(count, str):
++            count = decimal.Decimal(count.strip())
++        return locale.plural_form(count)
++    except (ArithmeticError, ValueError, TypeError):
++        return 'other'
++
++
+ def get_currency_symbol(currency: str, locale: Locale | str | None = None) -> str:
+     """Return the symbol used by the locale for the specified currency.
+ 
+@@ -190,7 +198,7 @@ def get_currency_unit_pattern(
+     """
+     loc = Locale.parse(locale or LC_MONETARY)
+     if count is not None:
+-        plural_form = loc.plural_form(count)
++        plural_form = _safe_plural_form(loc, count)
+         try:
+             return loc._data['currency_unit_patterns'][plural_form]
+         except LookupError:
+@@ -667,34 +675,51 @@ def _get_compact_format(
+         number = decimal.Decimal(str(number))
+     if number.is_nan() or number.is_infinite():
+         return number, None
+-    format = None
+-    for magnitude in sorted([int(m) for m in compact_format["other"]], reverse=True):
++    magnitudes = sorted(int(m) for m in compact_format["other"])
++
++    def _divisor(magnitude: int | None) -> int:
++        if magnitude is None:
++            return 1
++        pattern = parse_pattern(compact_format["other"][str(magnitude)]).pattern
++        # if the pattern is "0", we do not divide the number
++        if pattern == "0":
++            return 1
++        # otherwise, we need to divide the number by the magnitude but remove zeros
++        # equal to the number of 0's in the pattern minus 1
++        return magnitude // (10 ** (pattern.count("0") - 1))
++
++    # find the largest magnitude not exceeding the number
++    index = -1
++    for i, magnitude in enumerate(magnitudes):
+         if abs(number) >= magnitude:
+-            # check the pattern using "other" as the amount
+-            format = compact_format["other"][str(magnitude)]
+-            pattern = parse_pattern(format).pattern
+-            # if the pattern is "0", we do not divide the number
+-            if pattern == "0":
+-                break
+-            # otherwise, we need to divide the number by the magnitude but remove zeros
+-            # equal to the number of 0's in the pattern minus 1
+-            number = cast(
+-                decimal.Decimal,
+-                number / (magnitude // (10 ** (pattern.count("0") - 1))),
+-            )
+-            # round to the number of fraction digits requested
+-            rounded = round(number, fraction_digits)
+-            # if the remaining number is singular, use the singular format
+-            plural_form = locale.plural_form(abs(number))
+-            if plural_form not in compact_format:
+-                plural_form = "other"
+-            if number == 1 and "1" in compact_format:
+-                plural_form = "1"
+-            if str(magnitude) not in compact_format[plural_form]:
+-                plural_form = "other"  # fall back to other as the implicit default
+-            format = compact_format[plural_form][str(magnitude)]
+-            number = rounded
+-            break
++            index = i
++    # if rounding the number for display carries it into the next magnitude
++    # (e.g. 999999 -> "1000K"), use the next magnitude instead ("1M")
++    if index + 1 < len(magnitudes):
++        divisor = _divisor(magnitudes[index] if index >= 0 else None)
++        rounded = round(cast(decimal.Decimal, number / divisor), fraction_digits)
++        if abs(rounded) * divisor >= magnitudes[index + 1]:
++            index += 1
++    if index < 0:
++        return number, None
++    magnitude = magnitudes[index]
++    format = compact_format["other"][str(magnitude)]
++    divisor = _divisor(magnitude)
++    if parse_pattern(format).pattern == "0":
++        return number, format
++    number = cast(decimal.Decimal, number / divisor)
++    # round to the number of fraction digits requested
++    rounded = round(number, fraction_digits)
++    # the plural form is chosen for the number as it is displayed
++    plural_form = locale.plural_form(abs(rounded))
++    if plural_form not in compact_format:
++        plural_form = "other"
++    if rounded == 1 and "1" in compact_format:
++        plural_form = "1"
++    if str(magnitude) not in compact_format[plural_form]:
++        plural_form = "other"  # fall back to other as the implicit default
++    format = compact_format[plural_form][str(magnitude)]
++    number = rounded
+     return number, format
+ 
+ 
+@@ -860,22 +885,14 @@ def _format_currency_long_name(
+     # locale data. So there is no point implementing that.
+     # Step 2.
+ 
+-    # Correct number to numeric type, important for looking up plural rules:
+-    number_n = float(number) if isinstance(number, str) else number
+-
+-    # Step 3.
+-    unit_pattern = get_currency_unit_pattern(currency, count=number_n, locale=locale)
+-
+-    # Step 4.
+-    display_name = get_currency_name(currency, count=number_n, locale=locale)
+-
+-    # Step 5.
++    # Step 5 (done first, as the plural form must be chosen for the number
++    # as it is displayed, not for the original value).
+     if not format:
+         format = locale.decimal_formats[None]
+ 
+     pattern = parse_pattern(format)
+ 
+-    number_part = pattern.apply(
++    number_part, display_value = pattern._format(
+         number,
+         locale,
+         currency=currency,
+@@ -884,6 +901,13 @@ def _format_currency_long_name(
+         group_separator=group_separator,
+         numbering_system=numbering_system,
+     )
++    count = _currency_plural_operand(display_value)
++
++    # Step 3.
++    unit_pattern = get_currency_unit_pattern(currency, count=count, locale=locale)
++
++    # Step 4.
++    display_name = get_currency_name(currency, count=count, locale=locale)
+ 
+     return unit_pattern.format(number_part, display_name)
+ 
+@@ -1265,6 +1289,35 @@ def _remove_trailing_zeros_after_decimal(string: str, decimal_symbol: str) -> st
+     return string
+ 
+ 
++def _displayed_decimal(value: decimal.Decimal, frac_prec: tuple[int, int]) -> decimal.Decimal:
++    """Return the (absolute) value exactly as it is displayed with the given
++    fraction precision, including visible trailing fraction zeros."""
++    rounded = value.quantize(get_decimal_quantum(frac_prec[1]))
++    integer_part, _, fraction = f"{rounded:f}".partition(".")
++    min_frac, max_frac = frac_prec
++    if len(fraction) < min_frac:
++        fraction += '0' * (min_frac - len(fraction))
++    if max_frac == 0 or (min_frac == 0 and int(fraction or '0') == 0):
++        fraction = ''
++    while len(fraction) > min_frac and fraction[-1] == '0':
++        fraction = fraction[:-1]
++    return decimal.Decimal(f"{integer_part}.{fraction}" if fraction else integer_part)
++
++
++def _currency_plural_operand(value: decimal.Decimal) -> decimal.Decimal:
++    """Return the numeric value used to select the plural form of a currency name."""
++    if not value.is_finite():
++        return value
++    if value == value.to_integral_value():
++        return value.quantize(decimal.Decimal(1))
++    return value.normalize()
++
++
++def _strip_quoted(text: str) -> str:
++    """Remove quoted literal text from a pattern affix."""
++    return re.sub(r"'[^']*'", '', text)
++
++
+ _number_pattern_re = re.compile(
+     r"(?P<prefix>(?:[^'0-9@#.,]|'[^']*')*)"
+     r"(?P<number>[0-9@#.,E+]*)"
+@@ -1331,6 +1384,10 @@ def parse_pattern(pattern: NumberPattern | str) -> NumberPattern:
+     def parse_precision(p):
+         """Calculate the min and max allowed digits"""
+         min = max = 0
++        if '@' in p:
++            # Significant digits: only '@' and the '#' following them count;
++            # leading '#' characters are just placeholders for grouping.
++            p = p[p.index('@'):]
+         for c in p:
+             if c in '@0':
+                 min += 1
+@@ -1402,9 +1459,11 @@ class NumberPattern:
+         with the scale at all and keep it to 0.
+         """
+         scale = 0
+-        if '%' in ''.join(self.prefix + self.suffix):
++        # Quoted text is literal and does not affect the scale.
++        affixes = _strip_quoted(''.join(self.prefix + self.suffix))
++        if '%' in affixes:
+             scale = 2
+-        elif '‰' in ''.join(self.prefix + self.suffix):
++        elif '‰' in affixes:
+             scale = 3
+         return scale
+ 
+@@ -1417,9 +1476,9 @@ class NumberPattern:
+     ) -> tuple[decimal.Decimal, int, str]:
+         """Returns normalized scientific notation components of a value."""
+         # Normalize value to only have one lead digit.
+-        exp = value.adjusted()
++        exp = value.adjusted() if value else 0
+         value = value * get_decimal_quantum(exp)
+-        assert value.adjusted() == 0
++        assert not value or value.adjusted() == 0
+ 
+         # Shift exponent and value by the minimum number of leading digits
+         # imposed by the rendering pattern. And always make that number
+@@ -1476,6 +1535,97 @@ class NumberPattern:
+         :rtype: str
+         :raise UnsupportedNumberingSystemError: If the numbering system is not supported by the locale.
+         """
++        return self._format(
++            value,
++            locale,
++            currency=currency,
++            currency_digits=currency_digits,
++            decimal_quantization=decimal_quantization,
++            force_frac=force_frac,
++            group_separator=group_separator,
++            numbering_system=numbering_system,
++        )[0]
++
++    def _format(
++        self,
++        value: float | decimal.Decimal | str,
++        locale: Locale | str | None,
++        currency: str | None = None,
++        currency_digits: bool = True,
++        decimal_quantization: bool = True,
++        force_frac: tuple[int, int] | None = None,
++        group_separator: bool = True,
++        *,
++        numbering_system: Literal["default"] | str = "latn",
++    ) -> tuple[str, decimal.Decimal]:
++        """Like `apply`, but also return the absolute value as it is displayed."""
++        number, display_value = self._apply(
++            value,
++            locale,
++            currency=currency,
++            currency_digits=currency_digits,
++            decimal_quantization=decimal_quantization,
++            force_frac=force_frac,
++            group_separator=group_separator,
++            numbering_system=numbering_system,
++        )
++        is_negative = number[0]
++        retval = ''.join(
++            (
++                self._render_affix(self.prefix[is_negative], locale, currency, display_value),
++                number[1] if self.number_pattern != '' else '',
++                self._render_affix(self.suffix[is_negative], locale, currency, display_value),
++            ),
++        )
++        return retval, display_value
++
++    def _render_affix(
++        self,
++        affix: str,
++        locale: Locale | str | None,
++        currency: str | None,
++        display_value: decimal.Decimal,
++    ) -> str:
++        """Render a prefix or suffix: substitute currency placeholders outside of
++        quotes, and unquote quoted literal text (``''`` stands for a single quote).
++        """
++        if "'" not in affix and ('¤' not in affix or currency is None):
++            return affix
++
++        def _replace_currency(text: str) -> str:
++            if '¤' not in text or currency is None:
++                return text
++            text = text.replace('¤¤¤', get_currency_name(currency, _currency_plural_operand(display_value), locale))
++            text = text.replace('¤¤', currency.upper())
++            return text.replace('¤', get_currency_symbol(currency, locale))
++
++        result = []
++        pos = 0
++        for m in re.finditer(r"'([^']*)'", affix):
++            result.append(_replace_currency(affix[pos:m.start()]))
++            result.append(m.group(1) or "'")
++            pos = m.end()
++        result.append(_replace_currency(affix[pos:]))
++        return ''.join(result)
++
++    def _apply(
++        self,
++        value: float | decimal.Decimal | str,
++        locale: Locale | str | None,
++        currency: str | None = None,
++        currency_digits: bool = True,
++        decimal_quantization: bool = True,
++        force_frac: tuple[int, int] | None = None,
++        group_separator: bool = True,
++        *,
++        numbering_system: Literal["default"] | str = "latn",
++    ) -> tuple[tuple[int, str], decimal.Decimal]:
++        """Render the numeric part of the pattern.
++
++        Returns ``((is_negative, number_string), display_value)`` where
++        ``display_value`` is the (absolute, unscaled-by-exponent) value as it is
++        displayed, suitable for choosing plural forms.
++        """
+         if not isinstance(value, decimal.Decimal):
+             value = decimal.Decimal(str(value))
+ 
+@@ -1485,13 +1635,15 @@ class NumberPattern:
+         is_negative = int(value.is_signed())
+         value = abs(value).normalize()
+ 
+-        # Prepare scientific notation metadata.
+-        if self.exp_prec:
+-            value, exp, exp_sign = self.scientific_notation_elements(
+-                value,
+-                locale,
++        # Infinity and NaN can not be rendered as digits.
++        if value.is_infinite():
++            return (is_negative, get_infinity_symbol(locale, numbering_system=numbering_system)), value
++        if value.is_nan():
++            nan_symbol = _get_number_symbols(
++                Locale.parse(locale or LC_NUMERIC),
+                 numbering_system=numbering_system,
+-            )
++            ).get('nan', 'NaN')
++            return (is_negative, nan_symbol), value
+ 
+         # Adjust the precision of the fractional part and force it to the
+         # currency's if necessary.
+@@ -1500,7 +1652,7 @@ class NumberPattern:
+             warnings.warn(
+                 'The force_frac parameter to NumberPattern.apply() is deprecated.',
+                 DeprecationWarning,
+-                stacklevel=2,
++                stacklevel=3,
+             )
+             frac_prec = force_frac
+         elif currency and currency_digits:
+@@ -1508,6 +1660,21 @@ class NumberPattern:
+         else:
+             frac_prec = self.frac_prec
+ 
++        # Prepare scientific notation metadata.
++        if self.exp_prec:
++            if decimal_quantization and frac_prec != (0, 0) and value:
++                # Round to the displayed number of significant digits first, so
++                # that a carry (e.g. 9.9996 -> 10.00) is reflected in the exponent.
++                significant = max(1, self.int_prec[0]) + frac_prec[1]
++                value = value.quantize(
++                    decimal.Decimal(1).scaleb(value.adjusted() - significant + 1),
++                ).normalize()
++            value, exp, exp_sign = self.scientific_notation_elements(
++                value,
++                locale,
++                numbering_system=numbering_system,
++            )
++
+         # Bump decimal precision to the natural precision of the number if it
+         # exceeds the one we're about to use. This adaptative precision is only
+         # triggered if the decimal quantization is disabled or if a scientific
+@@ -1519,6 +1686,7 @@ class NumberPattern:
+ 
+         # Render scientific notation.
+         if self.exp_prec:
++            display_value = _displayed_decimal(value, frac_prec)
+             number = ''.join([
+                 self._quantize_value(value, locale, frac_prec, group_separator, numbering_system=numbering_system),
+                 get_exponential_symbol(locale, numbering_system=numbering_system),
+@@ -1529,13 +1697,18 @@ class NumberPattern:
+         # Is it a significant digits pattern?
+         elif '@' in self.pattern:
+             text = self._format_significant(value, self.int_prec[0], self.int_prec[1])
++            display_value = decimal.Decimal(text)
+             a, sep, b = text.partition(".")
+-            number = self._format_int(a, 0, 1000, locale, numbering_system=numbering_system)
++            if group_separator:
++                number = self._format_int(a, 0, 1000, locale, numbering_system=numbering_system)
++            else:
++                number = a
+             if sep:
+                 number += get_decimal_symbol(locale, numbering_system=numbering_system) + b
+ 
+         # A normal number pattern.
+         else:
++            display_value = _displayed_decimal(value, frac_prec)
+             number = self._quantize_value(
+                 value,
+                 locale,
+@@ -1544,24 +1717,7 @@ class NumberPattern:
+                 numbering_system=numbering_system,
+             )
+ 
+-        retval = ''.join(
+-            (
+-                self.prefix[is_negative],
+-                number if self.number_pattern != '' else '',
+-                self.suffix[is_negative],
+-            ),
+-        )
+-
+-        if '¤' in retval and currency is not None:
+-            retval = retval.replace('¤¤¤', get_currency_name(currency, value, locale))
+-            retval = retval.replace('¤¤', currency.upper())
+-            retval = retval.replace('¤', get_currency_symbol(currency, locale))
+-
+-        # remove single quotes around text, except for doubled single quotes
+-        # which are replaced with a single quote
+-        retval = re.sub(r"'([^']*)'", lambda m: m.group(1) or "'", retval)
+-
+-        return retval
++        return (is_negative, number), display_value
+ 
+     #
+     # This is one tricky piece of code.  The idea is to rely as much as possible
+diff --git a/babel/plural.py b/babel/plural.py
+index 14cadce..e21b48b 100644
+--- a/babel/plural.py
++++ b/babel/plural.py
+@@ -66,8 +66,13 @@ def extract_operands(
+     if isinstance(n, decimal.Decimal):
+         dec_tuple = n.as_tuple()
+         exp = dec_tuple.exponent
+-        fraction_digits = dec_tuple.digits[exp:] if exp < 0 else ()
+-        trailing = ''.join(str(d) for d in fraction_digits)
++        if isinstance(exp, int) and exp < 0:
++            # Left-pad with zeros so that e.g. Decimal('0.05') has the two
++            # fraction digits "05".
++            digits = ''.join(str(d) for d in dec_tuple.digits).rjust(-exp, '0')
++            trailing = digits[exp:]
++        else:
++            trailing = ''
+         no_trailing = trailing.rstrip('0')
+         v = len(trailing)
+         w = len(no_trailing)
+@@ -179,8 +184,13 @@ def to_javascript(rule: Mapping[str, str] | Iterable[tuple[str, str]] | PluralRu
+     """Convert a list/dict of rules or a `PluralRule` object into a JavaScript
+     function.  This function depends on no external library:
+ 
+-    >>> to_javascript({'one': 'n is 1'})
+-    "(function(n) { return (n == 1) ? 'one' : 'other'; })"
++    >>> to_javascript({'one': 'n is 1'})  # doctest: +ELLIPSIS
++    "(function(n) { var ...; return (n == 1) ? 'one' : 'other'; })"
++
++    The function accepts a number, or a string representation of a number
++    (so that visible trailing fraction zeros, as in ``"1.0"``, can be taken
++    into account), and computes the same plural operands as the Python
++    implementation.
+ 
+     Implementation detail: The function generated will probably evaluate
+     expressions involved into range operations multiple times.  This has the
+@@ -191,13 +201,29 @@ def to_javascript(rule: Mapping[str, str] | Iterable[tuple[str, str]] | PluralRu
+     :raise RuleError: if the expression is malformed
+     """
+     to_js = _JavaScriptCompiler().compile
+-    result = ['(function(n) { return ']
++    result = ['(function(n) { ', _JAVASCRIPT_OPERANDS, 'return ']
+     for tag, ast in PluralRule.parse(rule).abstract:
+         result.append(f"{to_js(ast)} ? {tag!r} : ")
+     result.append('%r; })' % _fallback_tag)
+     return ''.join(result)
+ 
+ 
++# JavaScript prelude computing the CLDR plural operands (n, i, v, w, f, t)
++# from the function argument the same way `extract_operands` does.
++_JAVASCRIPT_OPERANDS = (
++    "var s = String(n).replace(/^\\s+|\\s+$/g, '').replace(/^[-+]/, ''), "
++    "x = s.split(/[eE]/), p = x.length > 1 ? parseInt(x[1], 10) : 0, "
++    "d = x[0].split('.'), ip = d[0], fp = d.length > 1 ? d[1] : '', "
++    "g = ip + fp, q = ip.length + p, z = function(k) { return new Array(k + 1).join('0'); }; "
++    "if (p !== 0) { if (q <= 0) { ip = '0'; fp = z(-q) + g; } "
++    "else if (q >= g.length) { ip = g + z(q - g.length); fp = ''; } "
++    "else { ip = g.slice(0, q); fp = g.slice(q); } } "
++    "n = Math.abs(Number(s)); "
++    "var i = parseInt(ip || '0', 10), v = fp.length, f = v ? parseInt(fp, 10) : 0, "
++    "tp = fp.replace(/0+$/, ''), w = tp.length, t = w ? parseInt(tp, 10) : 0; "
++)
++
++
+ def to_python(
+     rule: Mapping[str, str] | Iterable[tuple[str, str]] | PluralRule,
+ ) -> Callable[[float | decimal.Decimal], str]:
+@@ -592,6 +618,9 @@ class _GettextCompiler(_Compiler):
+     compile_w = compile_zero
+     compile_f = compile_zero
+     compile_t = compile_zero
++    # The compact decimal exponent is not supported (always 0, as in Python).
++    compile_c = compile_zero
++    compile_e = compile_zero
+ 
+     def compile_relation(self, method, expr, range_list):
+         rv = []
+@@ -607,21 +636,22 @@ class _GettextCompiler(_Compiler):
+ 
+ 
+ class _JavaScriptCompiler(_GettextCompiler):
+-    """Compiles the expression to plain of JavaScript."""
++    """Compiles the expression to plain of JavaScript.
+ 
+-    # XXX: presently javascript does not support any of the
+-    # fraction support and basically only deals with integers.
+-    compile_i = lambda x: 'parseInt(n, 10)'
+-    compile_v = compile_zero
+-    compile_w = compile_zero
+-    compile_f = compile_zero
+-    compile_t = compile_zero
++    The operands are computed by the `_JAVASCRIPT_OPERANDS` prelude.
++    """
++
++    compile_i = lambda x: 'i'
++    compile_v = lambda x: 'v'
++    compile_w = lambda x: 'w'
++    compile_f = lambda x: 'f'
++    compile_t = lambda x: 't'
+ 
+     def compile_relation(self, method, expr, range_list):
+         code = _GettextCompiler.compile_relation(self, method, expr, range_list)
+         if method == 'in':
+             expr = self.compile(expr)
+-            code = f"(parseInt({expr}, 10) == {expr} && {code})"
++            code = f"(Math.floor({expr}) == {expr} && {code})"
+         return code
+ 
+ 
+diff --git a/babel/units.py b/babel/units.py
+index 0f32014..0df84c8 100644
+--- a/babel/units.py
++++ b/babel/units.py
+@@ -5,7 +5,7 @@ import warnings
+ from typing import Literal
+ 
+ from babel.core import Locale
+-from babel.numbers import LC_NUMERIC, format_decimal
++from babel.numbers import LC_NUMERIC, format_decimal, parse_pattern
+ 
+ _DEPRECATED_UNIT_IDS: dict[str, str] = {
+     # Unit IDs deprecated in CLDR 48
+@@ -91,7 +91,7 @@ def _find_unit_pattern(unit_id: str, locale: Locale | str | None = None) -> str
+ 
+     # ... and finally fuzzy matching.
+     for unit_pattern in sorted(unit_patterns, key=len):
+-        if unit_pattern.endswith(unit_id):
++        if unit_pattern.endswith(f"-{unit_id}"):
+             return unit_pattern
+     return None
+ 
+@@ -166,13 +166,17 @@ def format_unit(
+         formatted_value = value
+         plural_form = "one"
+     else:
+-        formatted_value = format_decimal(
++        pattern = parse_pattern(format if format is not None else locale.decimal_formats[None])
++        formatted_value, display_value = pattern._format(
+             value,
+-            format,
+             locale,
+             numbering_system=numbering_system,
+         )
+-        plural_form = locale.plural_form(value)
++        # The plural form is chosen for the number as it is displayed.
++        try:
++            plural_form = locale.plural_form(display_value)
++        except (ArithmeticError, ValueError):
++            plural_form = "other"
+ 
+     length_patterns = locale._data["unit_patterns"][q_unit].get(length, {})  # resolves aliases
+     # Fall back from the correct plural form to "other"

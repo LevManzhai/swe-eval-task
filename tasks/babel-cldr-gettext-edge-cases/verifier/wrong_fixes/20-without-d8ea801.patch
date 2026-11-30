@@ -1,0 +1,411 @@
+diff --git a/babel/dates.py b/babel/dates.py
+index bbf447f..d75bb4e 100644
+--- a/babel/dates.py
++++ b/babel/dates.py
+@@ -578,10 +578,10 @@ def get_timezone_location(
+     territory = get_global('zone_territories').get(zone)
+     if territory not in locale.territories:
+         territory = 'ZZ'  # invalid/unknown
+-    territory_name = locale.territories[territory]
++    territory_name = locale.territories.get(territory)
+     if (
+         not return_city
+-        and territory
++        and territory_name
+         and len(get_global('territory_zones').get(territory, [])) == 1
+     ):
+         return region_format % territory_name
+@@ -600,6 +600,10 @@ def get_timezone_location(
+ 
+     if return_city:
+         return city_name
++    if territory_name is None:
++        # The locale has no name for the zone's region, not even for the
++        # "unknown region" fallback, so the region is left out.
++        return region_format % city_name
+     return region_format % (
+         fallback_format
+         % {
+@@ -968,7 +972,7 @@ def format_skeleton(
+     >>> format_skeleton('GH', t, fuzzy=True, locale='fi_FI')  # GH is not in the Finnish locale and there is no close match, an error is thrown
+     Traceback (most recent call last):
+         ...
+-    KeyError: None
++    KeyError: 'GH'
+ 
+     After the skeleton is resolved to a pattern `format_datetime` is called so
+     all timezone processing etc is the same as for that.
+@@ -979,12 +983,12 @@ def format_skeleton(
+     :param tzinfo: the time-zone to apply to the time for display
+     :param fuzzy: If the skeleton is not found, allow choosing a skeleton that's
+                   close enough to it. If there is no close match, a `KeyError`
+-                  is thrown.
++                  with the requested skeleton is thrown.
+     :param locale: a `Locale` object or a locale identifier. Defaults to the system time locale.
+     """
+     locale = Locale.parse(locale or LC_TIME)
+     if fuzzy and skeleton not in locale.datetime_skeletons:
+-        skeleton = match_skeleton(skeleton, locale.datetime_skeletons)
++        skeleton = match_skeleton(skeleton, locale.datetime_skeletons) or skeleton
+     format = locale.datetime_skeletons[skeleton]
+     return format_datetime(datetime, format, tzinfo, locale)
+ 
+@@ -1081,7 +1085,7 @@ def format_timedelta(
+         )
+         format = 'long'
+     if isinstance(delta, datetime.timedelta):
+-        seconds = int((delta.days * 86400) + delta.seconds)
++        seconds = delta.total_seconds()
+     else:
+         seconds = delta
+     locale = Locale.parse(locale or LC_TIME)
+@@ -1439,7 +1443,12 @@ def parse_date(
+     day = int(numbers[indexes['D']])
+     if month > 12:
+         month, day = day, month
+-    return datetime.date(year, month, day)
++    try:
++        return datetime.date(year, month, day)
++    except ValueError as e:
++        raise ParseError(
++            f"'{string}' does not represent a valid date for format '{fmt.pattern}'",
++        ) from e
+ 
+ 
+ def parse_time(
+@@ -1492,19 +1501,28 @@ def parse_time(
+     # TODO: support time zones
+ 
+     # Check if the format specifies a period to be used;
+-    # if it does, look for 'pm' to figure out an offset.
+-    hour_offset = 0
+-    if 'a' in format_str and 'pm' in string.lower():
+-        hour_offset = 12
++    # if it does, convert the hour from the 12-hour clock, on which
++    # 12 AM and 12 PM are 00:00 and 12:00 respectively.
++    hour = int(numbers[indexes['H']])
++    if 'a' in format_str:
++        if 'pm' in string.lower():
++            if hour != 12:
++                hour += 12
++        elif 'am' in string.lower() and hour == 12:
++            hour = 0
+ 
+     # Parse up to three numbers from the string.
+     minute = second = 0
+-    hour = int(numbers[indexes['H']]) + hour_offset
+     if len(numbers) > 1:
+         minute = int(numbers[indexes['M']])
+         if len(numbers) > 2:
+             second = int(numbers[indexes['S']])
+-    return datetime.time(hour, minute, second)
++    try:
++        return datetime.time(hour, minute, second)
++    except ValueError as e:
++        raise ParseError(
++            f"'{string}' does not represent a valid time for format '{fmt.pattern}'",
++        ) from e
+ 
+ 
+ class DateTimePattern:
+@@ -1780,11 +1798,12 @@ class DateTimeFormat:
+     def format_frac_seconds(self, num: int) -> str:
+         """ Return fractional seconds.
+ 
+-        Rounds the time's microseconds to the precision given by the number \
+-        of digits passed in.
++        Truncates the time's microseconds to the number of digits passed in,
++        as specified by UTS #35.
+         """
+-        value = self.value.microsecond / 1000000
+-        return self.format(round(value, num) * 10**num, num)
++        micro = self.value.microsecond
++        frac = micro // 10**(6 - num) if num <= 6 else micro * 10**(num - 6)
++        return self.format(frac, num)
+ 
+     def format_milliseconds_in_day(self, num):
+         msecs = (
+diff --git a/babel/messages/catalog.py b/babel/messages/catalog.py
+index be6d13b..88a303f 100644
+--- a/babel/messages/catalog.py
++++ b/babel/messages/catalog.py
+@@ -18,6 +18,7 @@ from copy import copy
+ from difflib import SequenceMatcher
+ from email import message_from_string
+ from heapq import nlargest
++from itertools import groupby
+ from string import Formatter
+ from typing import TYPE_CHECKING, TypedDict
+ 
+@@ -181,8 +182,9 @@ class Message:
+             self.flags.add('python-brace-format')
+         else:
+             self.flags.discard('python-brace-format')
+-        self.auto_comments = list(dict.fromkeys(auto_comments)) if auto_comments else []
+-        self.user_comments = list(dict.fromkeys(user_comments)) if user_comments else []
++        # Collapse consecutive repeats without losing repeated wrapped fragments.
++        self.auto_comments = [comment for comment, _ in groupby(auto_comments)] if auto_comments else []
++        self.user_comments = [comment for comment, _ in groupby(user_comments)] if user_comments else []
+         if previous_id:
+             if isinstance(previous_id, str):
+                 self.previous_id = [previous_id]
+@@ -207,21 +209,33 @@ class Message:
+         return _cmp(values_to_compare(self), values_to_compare(other))
+ 
+     def __gt__(self, other: object) -> bool:
++        if not isinstance(other, Message):
++            return NotImplemented
+         return self.__cmp__(other) > 0
+ 
+     def __lt__(self, other: object) -> bool:
++        if not isinstance(other, Message):
++            return NotImplemented
+         return self.__cmp__(other) < 0
+ 
+     def __ge__(self, other: object) -> bool:
++        if not isinstance(other, Message):
++            return NotImplemented
+         return self.__cmp__(other) >= 0
+ 
+     def __le__(self, other: object) -> bool:
++        if not isinstance(other, Message):
++            return NotImplemented
+         return self.__cmp__(other) <= 0
+ 
+     def __eq__(self, other: object) -> bool:
++        if not isinstance(other, Message):
++            return NotImplemented
+         return self.__cmp__(other) == 0
+ 
+     def __ne__(self, other: object) -> bool:
++        if not isinstance(other, Message):
++            return NotImplemented
+         return self.__cmp__(other) != 0
+ 
+     def is_identical(self, other: Message) -> bool:
+@@ -585,17 +599,22 @@ class Catalog:
+                 self.language_team = value
+             elif name == 'content-type':
+                 params = parse_separated_header(value)
+-                if 'charset' in params:
+-                    self.charset = params['charset'].lower()
++                charset = params.get('charset', '').lower()
++                # Ignore the placeholder in gettext's templates (`charset=CHARSET`).
++                if charset and charset != 'charset':
++                    self.charset = charset
+             elif name == 'plural-forms':
+                 params = parse_separated_header(f" ;{value}")
+                 self._num_plurals = int(params.get('nplurals', 2))
+                 self._plural_expr = params.get('plural', '(n != 1)')
+             elif name == 'pot-creation-date':
+-                self.creation_date = _parse_datetime_header(value)
++                # Keep last value instead of crashing on blank values
++                if value.strip():
++                    self.creation_date = _parse_datetime_header(value)
+             elif name == 'po-revision-date':
+                 # Keep the value if it's not the default one
+-                if 'YEAR' not in value:
++                # and don't crash trying to parse blank values
++                if 'YEAR' not in value and value.strip():
+                     self.revision_date = _parse_datetime_header(value)
+ 
+     @property
+@@ -1085,8 +1104,8 @@ class Catalog:
+         """
+         assert isinstance(other, Catalog)
+         for key in self._messages.keys() | other._messages.keys():
+-            message_1 = self.get(key)
+-            message_2 = other.get(key)
++            message_1 = self._messages.get(key)
++            message_2 = other._messages.get(key)
+             if message_1 is None or message_2 is None or not message_1.is_identical(message_2):
+                 return False
+         return dict(self.mime_headers) == dict(other.mime_headers)
+diff --git a/babel/messages/extract.py b/babel/messages/extract.py
+index 6c53410..a9c6b0e 100644
+--- a/babel/messages/extract.py
++++ b/babel/messages/extract.py
+@@ -587,14 +587,13 @@ def extract_python(
+     for tok, value, (lineno, _), _, _ in tokens:
+         if not call_stack and tok == NAME and value in ('def', 'class'):
+             in_def = True
+-        elif tok == OP and value == '(':
+-            if in_def:
+-                # Avoid false positives for declarations such as:
+-                # def gettext(arg='message'):
+-                in_def = False
+-                continue
+-            if funcname:
+-                call_stack.append(lineno)
++        elif in_def and tok == OP and value == '(':
++            # Avoid false positives for declarations such as:
++            # def gettext(arg='message'):
++            in_def = False
++            continue
++        elif funcname and tok == OP and (value == '(' or value == '['):
++            call_stack.append(lineno)
+         elif in_def and tok == OP and value == ':':
+             # End of a class definition without parens
+             in_def = False
+@@ -687,7 +686,7 @@ def extract_python(
+ 
+             elif tok != NL and not message_lineno:
+                 message_lineno = lineno
+-        elif len(call_stack) > 1 and tok == OP and value == ')':
++        elif len(call_stack) > 1 and tok == OP and (value == ')' or value == ']'):
+             call_stack.pop()
+         elif funcname and not call_stack:
+             funcname = None
+@@ -725,6 +724,9 @@ def _parse_python_string(value: str, encoding: str, future_flags: int) -> str |
+     if isinstance(code, ast.Expression):
+         body = code.body
+         if isinstance(body, ast.Constant):
++            if isinstance(body.value, bytes):
++                # TODO: we could raise an error or warning when this occurs
++                return None  # byte strings are not translatable
+             return body.value
+         if isinstance(body, ast.JoinedStr):  # f-string
+             if all(isinstance(node, ast.Constant) for node in body.values):
+@@ -940,7 +942,7 @@ def parse_template_string(
+                 # end of template string
+                 if level == 0 and expression_contents:
+                     expression_contents = expression_contents[0:-1]
+-                    fake_file_obj = io.BytesIO(expression_contents.encode())
++                    fake_file_obj = io.BytesIO(expression_contents.encode(options.get('encoding', 'utf-8')))
+                     yield from extract_javascript(
+                         fake_file_obj,
+                         keywords,
+diff --git a/babel/messages/jslexer.py b/babel/messages/jslexer.py
+index 57d41f2..9551133 100644
+--- a/babel/messages/jslexer.py
++++ b/babel/messages/jslexer.py
+@@ -23,7 +23,7 @@ operators: list[str] = sorted([
+     '[', ']', '{', '}', '!', '--', '++', '~', ',', ';', '.', ':',
+ ], key=len, reverse=True)  # fmt: skip
+ 
+-escapes: dict[str, str] = {'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t'}
++escapes: dict[str, str] = {'b': '\b', 'f': '\f', 'n': '\n', 'r': '\r', 't': '\t', 'v': '\v'}
+ 
+ name_re = re.compile(r'[\w$_][\w\d$_]*', re.UNICODE)
+ dotted_name_re = re.compile(r'[\w$_][\w\d$_.]*[\w\d$_.]', re.UNICODE)
+@@ -43,8 +43,8 @@ class Token(NamedTuple):
+ 
+ _rules: list[tuple[str | None, re.Pattern[str]]] = [
+     (None, re.compile(r'\s+', re.UNICODE)),
+-    (None, re.compile(r'<!--.*')),
+-    ('linecomment', re.compile(r'//.*')),
++    (None, re.compile(r'<!--[^\r\n]*')),
++    ('linecomment', re.compile(r'//[^\r\n]*')),
+     ('multilinecomment', re.compile(r'/\*.*?\*/', re.UNICODE | re.DOTALL)),
+     ('dotted_name', dotted_name_re),
+     ('name', name_re),
+diff --git a/babel/numbers.py b/babel/numbers.py
+index 094ff01..f884b92 100644
+--- a/babel/numbers.py
++++ b/babel/numbers.py
+@@ -668,33 +668,43 @@ def _get_compact_format(
+     if number.is_nan() or number.is_infinite():
+         return number, None
+     format = None
+-    for magnitude in sorted([int(m) for m in compact_format["other"]], reverse=True):
+-        if abs(number) >= magnitude:
+-            # check the pattern using "other" as the amount
+-            format = compact_format["other"][str(magnitude)]
+-            pattern = parse_pattern(format).pattern
+-            # if the pattern is "0", we do not divide the number
+-            if pattern == "0":
+-                break
+-            # otherwise, we need to divide the number by the magnitude but remove zeros
+-            # equal to the number of 0's in the pattern minus 1
+-            number = cast(
+-                decimal.Decimal,
+-                number / (magnitude // (10 ** (pattern.count("0") - 1))),
+-            )
+-            # round to the number of fraction digits requested
+-            rounded = round(number, fraction_digits)
+-            # if the remaining number is singular, use the singular format
+-            plural_form = locale.plural_form(abs(number))
+-            if plural_form not in compact_format:
+-                plural_form = "other"
+-            if number == 1 and "1" in compact_format:
+-                plural_form = "1"
+-            if str(magnitude) not in compact_format[plural_form]:
+-                plural_form = "other"  # fall back to other as the implicit default
+-            format = compact_format[plural_form][str(magnitude)]
+-            number = rounded
++    magnitudes = sorted([int(m) for m in compact_format["other"]], reverse=True)
++    abs_number = abs(number)
++    for index, magnitude in enumerate(magnitudes):
++        if abs_number < magnitude:
++            continue
++        # check the pattern using "other" as the amount
++        format = compact_format["other"][str(magnitude)]
++        pattern = parse_pattern(format).pattern
++        # if the pattern is "0", we do not divide the number
++        if pattern == "0":
+             break
++        # otherwise, we need to divide the number by the magnitude but remove zeros
++        # equal to the number of 0's in the pattern minus 1
++        divisor = magnitude // (10 ** (pattern.count("0") - 1))
++        scaled = cast(decimal.Decimal, number / divisor)
++        # round to the number of fraction digits requested
++        rounded = round(scaled, fraction_digits)
++        # Rounding can carry the value up into the next magnitude, e.g.
++        # 999_999 would otherwise render as "1000K". The CLDR algorithm
++        # selects the pattern from the rounded value, so redo the lookup
++        # one magnitude up to get "1M" instead.
++        if index > 0 and abs(rounded) * divisor >= magnitudes[index - 1]:
++            bumped = decimal.Decimal(magnitudes[index - 1]).copy_sign(number)
++            return _get_compact_format(bumped, compact_format, locale, fraction_digits)
++        # Select the plural form from the displayed number. Optional trailing
++        # fractional zeros are not rendered by the compact pattern.
++        plural_number = abs(rounded).normalize()
++        plural_form = locale.plural_form(plural_number)
++        if plural_form not in compact_format:
++            plural_form = "other"
++        if rounded == 1 and str(magnitude) in compact_format.get("1", {}):
++            plural_form = "1"
++        if str(magnitude) not in compact_format[plural_form]:
++            plural_form = "other"  # fall back to other as the implicit default
++        format = compact_format[plural_form][str(magnitude)]
++        number = rounded
++        break
+     return number, format
+ 
+ 
+diff --git a/babel/plural.py b/babel/plural.py
+index 14cadce..310f8bb 100644
+--- a/babel/plural.py
++++ b/babel/plural.py
+@@ -180,7 +180,9 @@ def to_javascript(rule: Mapping[str, str] | Iterable[tuple[str, str]] | PluralRu
+     function.  This function depends on no external library:
+ 
+     >>> to_javascript({'one': 'n is 1'})
+-    "(function(n) { return (n == 1) ? 'one' : 'other'; })"
++    "(function(n) { n = Math.abs(n); return (n == 1) ? 'one' : 'other'; })"
++
++    Negative numbers use their absolute value, as in :class:`PluralRule`.
+ 
+     Implementation detail: The function generated will probably evaluate
+     expressions involved into range operations multiple times.  This has the
+@@ -191,7 +193,7 @@ def to_javascript(rule: Mapping[str, str] | Iterable[tuple[str, str]] | PluralRu
+     :raise RuleError: if the expression is malformed
+     """
+     to_js = _JavaScriptCompiler().compile
+-    result = ['(function(n) { return ']
++    result = ['(function(n) { n = Math.abs(n); return ']
+     for tag, ast in PluralRule.parse(rule).abstract:
+         result.append(f"{to_js(ast)} ? {tag!r} : ")
+     result.append('%r; })' % _fallback_tag)
+diff --git a/babel/units.py b/babel/units.py
+index 0f32014..52fc56a 100644
+--- a/babel/units.py
++++ b/babel/units.py
+@@ -88,6 +88,7 @@ def _find_unit_pattern(unit_id: str, locale: Locale | str | None = None) -> str
+         )
+         if new_id in unit_patterns:
+             return new_id
++        unit_id = new_id
+ 
+     # ... and finally fuzzy matching.
+     for unit_pattern in sorted(unit_patterns, key=len):
