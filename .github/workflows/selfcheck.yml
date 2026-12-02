@@ -14,6 +14,7 @@ on:
         default: tomlkit-conformance
         type: choice
         options:
+          - sqlparse-format-edge-cases
           - babel-cldr-gettext-edge-cases
           - wcwidth-terminal-edge-cases
           - platformdirs-xdg-edge-cases

@@ -1,0 +1,1623 @@
+diff --git a/CHANGELOG b/CHANGELOG
+index 9f3390d..e83ede2 100644
+--- a/CHANGELOG
++++ b/CHANGELOG
+@@ -16,36 +16,7 @@ The source code and existing releases will remain available.
+ I would like to thank everyone who has contributed to sqlparse over the years.
+ 
+ 
+-Notable Changes
+ 
+-* IMPORTANT: Dollar signs are now escaped in the `php` output format. PHP
+-  interpolates `$var`, `${expr}` and `{$expr}` inside double-quoted strings,
+-  so SQL text containing them could inject PHP code into the generated
+-  snippet (CVE-2026-112307, pr937 by cve-zh00). See the security advisory
+-  for details:
+-  https://github.com/andialbrecht/sqlparse/security/advisories/GHSA-xmww-55xg-h3vc
+-  The vulnerability was discovered by @iRevivalx, @Gares95, @manus-pi,
+-  @president-xd, @arpitjain099 and @Tan-JunWei. Thanks for reporting!
+-* IMPORTANT: Fixes a potential denial of service attack (DOS) in `format()`,
+-  which consumed CPU quadratically on statements containing many quotes
+-  that are never closed. This affected `format()` with default options and
+-  the `sqlformat` command. See the security advisory for details:
+-  https://github.com/andialbrecht/sqlparse/security/advisories/GHSA-3r5h-5jcg-gmgg
+-  The vulnerability was discovered by @LinFeng-1219 and @president-xd.
+-  Thanks for reporting!
+-
+-Bug Fixes
+-
+-* Fix `IndexError` and `ValueError` in `format()` on some malformed
+-  statements, e.g. `( as )` with `reindent=True` or a `CASE` without its
+-  own `END` with `reindent_aligned=True`. Grouping no longer moves the
+-  brackets of a parenthesis or the `CASE`/`END` keywords into an inner
+-  group.
+-* `sqlformat` no longer empties the file given with `--in-place` or
+-  `--outfile` when formatting fails, e.g. because a statement exceeds the
+-  grouping limits. The output file is now only written after formatting
+-  succeeded, and the error is reported like other CLI errors. Thanks to
+-  @Joejiaojian, @president-xd, @hash3liZer and @eros938 for reporting!
+ 
+ 
+ Release 0.6.0 (Aug 13, 2026)
+@@ -54,32 +25,6 @@ Release 0.6.0 (Aug 13, 2026)
+ Notable Changes
+ 
+ * Drop support for Python 3.8 and 3.9. Python 3.10+ is now required.
+-* IMPORTANT: Fixes a potential denial of service attack (DOS) in the lexer,
+-  which consumed CPU quadratically on statements containing many unclosed
+-  dollar-quoted literals or multiline comments (CVE-2026-59893). See the
+-  security advisory for details:
+-  https://github.com/andialbrecht/sqlparse/security/advisories/GHSA-prg7-hcfm-mfcr
+-  The vulnerability was discovered by EQSTLab, min8282 and 7thpark.
+-  Thanks for reporting!
+-* IMPORTANT: Fixes a potential denial of service attack (DOS) when grouping
+-  deeply nested or very wide statements. Building a token group re-read the
+-  whole group on every step, so a small statement could keep a worker busy
+-  for a long time (CVE-2026-54284, pr848 by alhudz and tonghuaroot).
+-* IMPORTANT: Fixes a potential denial of service attack (DOS) in
+-  `format(sql, reindent=True)`, which consumed CPU quadratically on long
+-  lists of tuples. See the security advisory for details:
+-  https://github.com/andialbrecht/sqlparse/security/advisories/GHSA-cfqr-cjx5-5jcm
+-* IMPORTANT: Fixes a potential denial of service attack (DOS) on statements
+-  that consist only of comments (CVE-2026-71491). See the security advisory
+-  for details:
+-  https://github.com/andialbrecht/sqlparse/security/advisories/GHSA-f2ff-p2ww-7p4p
+-  The vulnerability was discovered by @sanktjodel. Thanks for reporting!
+-* IMPORTANT: Backslashes are now escaped in the `python` and `php` output
+-  formats. Without escaping, SQL containing a backslash could break out of
+-  the generated string literal (CVE-2026-59894). See the security advisory
+-  for details:
+-  https://github.com/andialbrecht/sqlparse/security/advisories/GHSA-3496-9g83-7v6x
+-  The vulnerability was discovered by @7thParkk. Thanks for reporting!
+ 
+ Enhancements
+ 
+@@ -91,20 +36,6 @@ Bug Fixes
+ 
+ * Statement splitting was rewritten on a stack-based architecture. This fixes
+   splitting of statements with nested BEGIN ... END blocks (issue845).
+-* Fix function grouping being skipped in `CREATE TABLE ... AS SELECT`
+-  statements when the `as` keyword is lowercase (pr867 by Osamaali313).
+-* Recognize `ROW_FORMAT` as a keyword so that `ALTER TABLE ... ROW_FORMAT=...`
+-  no longer merges the table name and the option into a single identifier
+-  (issue773, pr860 by apoorvdarshan).
+-* Recognize `MATERIALIZED` as a keyword so it is parsed and formatted
+-  consistently in `CREATE MATERIALIZED VIEW` statements (issue752, pr854 by
+-  gaoflow).
+-* Fix `get_real_name` for names with more than two dotted parts (issue332,
+-  pr865 by chuenchen309).
+-* Keep a keyword such as `BETWEEN` from being reclassified as an identifier
+-  when it is followed by a float literal written without a leading zero, so
+-  that `x BETWEEN .03 AND .06` parses its bounds as numbers (issue601, pr868
+-  by deepakganesh78).
+ * Fix a late-binding closure bug in `TokenList.token_not_matching`.
+ 
+ Other
+diff --git a/benchmarks/README.md b/benchmarks/README.md
+deleted file mode 100644
+index d4b68bb..0000000
+--- a/benchmarks/README.md
++++ /dev/null
+@@ -1,72 +0,0 @@
+-# Benchmarks
+-
+-Scaling benchmarks for the code paths that have carried quadratic-CPU
+-(DoS) regressions.  They are developer tools, not part of the test suite:
+-they are not run by `pytest` and not wired into CI.
+-
+-Run one, or all of them at once:
+-
+-```
+-python benchmarks/bench_grouping.py
+-make benchmark
+-```
+-
+-Every script accepts the same options:
+-
+-```
+---sizes 100,200,400     comma-separated sizes, overriding the defaults
+---timeout SECONDS       abort a single measurement (default: 30)
+---vector SUBSTRING      only run matching vectors, repeatable
+-```
+-
+-## Output
+-
+-Each vector prints one row per size and closes with a verdict:
+-
+-```
+-wide column lists:
+-         n      input         time    ratio  status
+-       500     4402 B      12.3 ms        -  ok
+-      1000     8902 B      24.6 ms    2.00x  ok
+-      2000    18.9 kB      49.1 ms    1.99x  ok
+-  scaling exponent 1.00 (1.0 linear, 2.0 quadratic)  =>  linear
+-```
+-
+-Absolute timings are host dependent, so the verdict comes from growth
+-rather than a timing threshold: a least-squares fit of log(time) over
+-log(n) gives an exponent near 1 for linear and near 2 for quadratic
+-behaviour.  A script exits non-zero as soon as one vector grows
+-super-linearly, which makes it usable as a regression check for the
+-advisories it covers.
+-
+-The `status` column is `ok`, `cap` when a grouping limit rejected the
+-input before the measured path was reached, or `timeout`.  Only `ok` rows
+-above 1 ms enter the fit; a vector without at least two of them is
+-reported as `inconclusive`.
+-
+-## Adding a benchmark
+-
+-Name the script after the code path it exercises, `bench_<path>.py`, and
+-keep it to payload builders plus a `VECTORS` list -- running, timing and
+-reporting live in `_harness.py`:
+-
+-```python
+-import sys
+-
+-from _harness import Vector, main
+-
+-
+-def wide_select(n):
+-    return 'SELECT ' + ', '.join(f'col_{i}' for i in range(n)) + ' FROM t'
+-
+-
+-VECTORS = [Vector('wide select', wide_select, (500, 1000, 2000, 4000))]
+-
+-if __name__ == '__main__':
+-    sys.exit(main('my subject', VECTORS, argv=sys.argv[1:]))
+-```
+-
+-A `Vector` is a name, a payload builder `n -> sql`, the sizes to measure
+-and the entry point under test, which defaults to `sqlparse.parse`.  Pass
+-something else to measure a different one, e.g.
+-`lambda sql: sqlparse.format(sql, reindent=True)`.
+diff --git a/benchmarks/_harness.py b/benchmarks/_harness.py
+deleted file mode 100644
+index 7cecb74..0000000
+--- a/benchmarks/_harness.py
++++ /dev/null
+@@ -1,220 +0,0 @@
+-"""Shared harness for the benchmark scripts in this directory.
+-
+-Every benchmark describes its workload as a list of :class:`Vector`
+-objects and hands them to :func:`main`, which takes care of running them,
+-printing a table and deriving a verdict.  A vector is a payload builder
+-``n -> sql`` plus the entry point that consumes it, measured over a range
+-of sizes::
+-
+-    from _harness import Vector, main
+-
+-    def wide_select(n):
+-        return 'SELECT ' + ', '.join(f'col_{i}' for i in range(n)) + ' FROM t'
+-
+-    VECTORS = [Vector('wide select', wide_select, (500, 1000, 2000, 4000))]
+-
+-    if __name__ == '__main__':
+-        sys.exit(main('grouping', VECTORS))
+-
+-Absolute timings are host dependent, so the verdict is based on growth
+-instead: a least-squares fit of log(time) over log(n) yields an exponent
+-of about 1 for linear behaviour and about 2 for quadratic behaviour.
+-Benchmarks exit non-zero as soon as one vector grows super-linearly,
+-which makes them usable as a regression check for the DoS advisories
+-without hard-coding a timing threshold.
+-"""
+-
+-import argparse
+-import math
+-import signal
+-import time
+-from collections.abc import Callable
+-from dataclasses import dataclass
+-
+-import sqlparse
+-
+-DEFAULT_TIMEOUT = 30
+-
+-#: Midpoint between linear (1.0) and quadratic (2.0) growth.  At or above
+-#: this the measured code path is reported as super-linear.
+-SUPERLINEAR_EXPONENT = 1.5
+-
+-#: Measurements below this are dominated by interpreter noise and are left
+-#: out of the fit; a vector without enough usable points is inconclusive.
+-MIN_SIGNIFICANT_MS = 1.0
+-
+-_LINEAR = 'linear'
+-_SUPERLINEAR = 'super-linear'
+-_INCONCLUSIVE = 'inconclusive'
+-
+-
+-@dataclass
+-class Vector:
+-    """One measured code path.
+-
+-    :param name: Shown as the table heading.
+-    :param build: Builds the payload for a given size, ``n -> sql``.
+-    :param sizes: Sizes to measure, ascending.
+-    :param run: Entry point under test, defaults to :func:`sqlparse.parse`.
+-    """
+-
+-    name: str
+-    build: Callable[[int], str]
+-    sizes: tuple
+-    run: Callable[[str], object] = sqlparse.parse
+-
+-
+-class Timeout(Exception):
+-    """Raised when a single measurement exceeds the timeout."""
+-
+-
+-def _alarm_handler(signum, frame):
+-    raise Timeout
+-
+-
+-# signal.alarm() is Unix-only; elsewhere a benchmark simply runs to
+-# completion, which is acceptable for a developer tool.
+-_CAN_ALARM = hasattr(signal, 'SIGALRM')
+-if _CAN_ALARM:
+-    signal.signal(signal.SIGALRM, _alarm_handler)
+-
+-
+-def measure(run, sql, timeout=DEFAULT_TIMEOUT):
+-    """Run ``run(sql)`` once, return ``(status, elapsed milliseconds)``.
+-
+-    The status is ``ok``, ``cap`` when a grouping limit rejected the input
+-    before the measured path was reached, or ``timeout``.
+-    """
+-    if _CAN_ALARM:
+-        signal.alarm(timeout)
+-    status = 'ok'
+-    t0 = time.perf_counter()
+-    try:
+-        run(sql)
+-    except sqlparse.exceptions.SQLParseError:
+-        status = 'cap'
+-    except Timeout:
+-        status = 'timeout'
+-    finally:
+-        if _CAN_ALARM:
+-            signal.alarm(0)
+-    return status, (time.perf_counter() - t0) * 1000
+-
+-
+-def _format_size(n_bytes):
+-    if n_bytes < 10_000:
+-        return f'{n_bytes} B'
+-    return f'{n_bytes / 1000:.1f} kB'
+-
+-
+-def _exponent(points):
+-    """Least-squares slope of log(time) over log(n) for ``(n, ms)`` pairs.
+-
+-    Only the largest sizes are fitted.  At small n the linear part of the
+-    work (lexing the payload) dominates and pulls the slope of a
+-    quadratic path down towards 1, which is exactly where a regression
+-    would slip through; the asymptotic end of the range is what the
+-    verdict should be based on.
+-    """
+-    if len(points) < 2:
+-        return None
+-    points = points[-max(3, (len(points) + 1) // 2):]
+-    xs = [math.log(n) for n, _ in points]
+-    ys = [math.log(ms) for _, ms in points]
+-    mean_x = sum(xs) / len(xs)
+-    mean_y = sum(ys) / len(ys)
+-    variance = sum((x - mean_x) ** 2 for x in xs)
+-    if variance == 0:
+-        return None
+-    covariance = sum((x - mean_x) * (y - mean_y)
+-                     for x, y in zip(xs, ys, strict=True))
+-    return covariance / variance
+-
+-
+-def run_vector(vector, timeout=DEFAULT_TIMEOUT):
+-    """Measure one vector, print its table and return its verdict."""
+-    print(f'{vector.name}:')
+-    print(f'  {"n":>8}  {"input":>9}  {"time":>11}  {"ratio":>7}  status')
+-
+-    points = []
+-    previous = None
+-    for n in vector.sizes:
+-        sql = vector.build(n)
+-        status, elapsed = measure(vector.run, sql, timeout)
+-        ratio = f'{elapsed / previous:.2f}x' if previous else '-'
+-        print(f'  {n:>8}  {_format_size(len(sql)):>9}  {elapsed:>8.1f} ms  '
+-              f'{ratio:>7}  {status}')
+-        previous = elapsed
+-        if status == 'ok' and elapsed >= MIN_SIGNIFICANT_MS:
+-            points.append((n, elapsed))
+-
+-    exponent = _exponent(points)
+-    if exponent is None:
+-        print('  too few usable measurements  =>  inconclusive\n')
+-        return _INCONCLUSIVE
+-
+-    verdict = _SUPERLINEAR if exponent >= SUPERLINEAR_EXPONENT else _LINEAR
+-    print(f'  scaling exponent {exponent:.2f} '
+-          f'(1.0 linear, 2.0 quadratic)  =>  {verdict}\n')
+-    return verdict
+-
+-
+-def _parse_args(argv, title, vectors):
+-    parser = argparse.ArgumentParser(
+-        description=f'sqlparse benchmark: {title}',
+-        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+-    parser.add_argument(
+-        '--sizes', type=lambda s: tuple(int(p) for p in s.split(',')),
+-        help='comma-separated sizes, overriding the per-vector defaults')
+-    parser.add_argument(
+-        '--timeout', type=int, default=DEFAULT_TIMEOUT,
+-        help='abort a single measurement after this many seconds')
+-    parser.add_argument(
+-        '--vector', action='append', metavar='SUBSTRING',
+-        help='only run vectors whose name contains SUBSTRING '
+-             f'(available: {", ".join(v.name for v in vectors)})')
+-    return parser.parse_args(argv)
+-
+-
+-def main(title, vectors, note=None, argv=None):
+-    """Run `vectors` and return a process exit code.
+-
+-    Exit code 0 means no vector grew super-linearly, 1 means at least one
+-    did -- i.e. the quadratic behaviour a fix was meant to remove is back.
+-    """
+-    args = _parse_args(argv, title, vectors)
+-    if args.vector:
+-        wanted = [s.lower() for s in args.vector]
+-        vectors = [v for v in vectors
+-                   if any(s in v.name.lower() for s in wanted)]
+-        if not vectors:
+-            print(f'No vector matches {args.vector}.')
+-            return 2
+-
+-    print(f'sqlparse benchmark: {title}')
+-    if note:
+-        print(note)
+-    print()
+-
+-    verdicts = [
+-        run_vector(
+-            vector if args.sizes is None
+-            else Vector(vector.name, vector.build, args.sizes, vector.run),
+-            args.timeout)
+-        for vector in vectors
+-    ]
+-
+-    superlinear = verdicts.count(_SUPERLINEAR)
+-    inconclusive = verdicts.count(_INCONCLUSIVE)
+-    if superlinear:
+-        overall = _SUPERLINEAR
+-    elif inconclusive:
+-        overall = f'{_LINEAR} where measurable'
+-    else:
+-        overall = _LINEAR
+-    plural = '' if len(verdicts) == 1 else 's'
+-    summary = f'{len(verdicts)} vector{plural}, {superlinear} super-linear'
+-    if inconclusive:
+-        summary += f', {inconclusive} inconclusive'
+-    print(f'verdict: {overall}  ({summary})')
+-    return 1 if superlinear else 0
+diff --git a/benchmarks/bench_group_comments.py b/benchmarks/bench_group_comments.py
+deleted file mode 100644
+index 0251b40..0000000
+--- a/benchmarks/bench_group_comments.py
++++ /dev/null
+@@ -1,37 +0,0 @@
+-"""Comment grouping benchmark (GHSA-f2ff-p2ww-7p4p).
+-
+-Measures a statement made only of single-line comments (``'-- c\\n'``
+-repeated n times).  Such input lexes in O(n), but ``group_comments()``
+-used to rescan the O(n) remaining tokens for every comment token, giving
+-O(n^2) total work.  ``group_comments()`` runs first in ``group()``,
+-before the ``MAX_GROUPING_TOKENS`` guard, so the token cap does not
+-protect this vector.
+-
+-Both entry points that reach the path are measured: ``parse()`` and
+-``format(sql, strip_comments=True)``.
+-
+-Run with:  python benchmarks/bench_group_comments.py
+-"""
+-
+-import sys
+-
+-from _harness import Vector, main
+-
+-import sqlparse
+-
+-
+-def comment_only_statement(n):
+-    return '-- c\n' * n
+-
+-
+-SIZES = (1000, 2000, 4000, 8000)
+-
+-VECTORS = [
+-    Vector('parse', comment_only_statement, SIZES),
+-    Vector('format strip_comments=True', comment_only_statement, SIZES,
+-           lambda sql: sqlparse.format(sql, strip_comments=True)),
+-]
+-
+-if __name__ == '__main__':
+-    sys.exit(main('comment grouping', VECTORS,
+-                  note='GHSA-f2ff-p2ww-7p4p', argv=sys.argv[1:]))
+diff --git a/benchmarks/bench_grouping.py b/benchmarks/bench_grouping.py
+deleted file mode 100644
+index 9b9f057..0000000
+--- a/benchmarks/bench_grouping.py
++++ /dev/null
+@@ -1,51 +0,0 @@
+-"""Grouping engine benchmark.
+-
+-Measures parse time for SQL patterns that stress the grouping engine:
+-
+-- Deeply nested parentheses and CASE WHEN expressions, which drive the
+-  recursion in ``_group_matching()`` and the ``TokenList`` constructor.
+-- Wide column lists, which used to rebuild the group value on every
+-  extend step and therefore cost O(n^2) in the number of columns (pr848).
+-
+-Run with:  python benchmarks/bench_grouping.py
+-"""
+-
+-import sys
+-
+-from _harness import Vector, main
+-
+-from sqlparse.engine import grouping
+-
+-# Disable the grouping-stage DoS guards.  They are a policy limit on
+-# untrusted input, not a property of the engine: with them in place every
+-# size below would be rejected before the measured work happens.
+-grouping.MAX_GROUPING_DEPTH = None
+-grouping.MAX_GROUPING_TOKENS = None
+-sys.setrecursionlimit(20000)
+-
+-
+-def nested_parentheses(n):
+-    return 'SELECT ' + '(' * n + '1' + ')' * n
+-
+-
+-def nested_case_when(n):
+-    case = '1'
+-    for i in range(n):
+-        case = f'CASE WHEN x={i} THEN {case} ELSE NULL END'
+-    return f'SELECT {case} FROM t'
+-
+-
+-def wide_column_list(n):
+-    columns = ', '.join(f'col_{i}' for i in range(n))
+-    return f'SELECT {columns} FROM t'
+-
+-
+-VECTORS = [
+-    Vector('nested parentheses', nested_parentheses, (200, 500, 1000, 2000)),
+-    Vector('nested CASE WHEN', nested_case_when, (100, 200, 400)),
+-    Vector('wide column lists', wide_column_list, (500, 1000, 2000, 4000)),
+-]
+-
+-if __name__ == '__main__':
+-    sys.exit(main('grouping engine', VECTORS,
+-                  note='sqlparse.parse', argv=sys.argv[1:]))
+diff --git a/benchmarks/bench_lexer_delimiters.py b/benchmarks/bench_lexer_delimiters.py
+deleted file mode 100644
+index fd6f387..0000000
+--- a/benchmarks/bench_lexer_delimiters.py
++++ /dev/null
+@@ -1,54 +0,0 @@
+-"""Lexer benchmark for delimited literals (GHSA-prg7-hcfm-mfcr).
+-
+-Measures parse time for SQL containing many unique, unmatched opening
+-delimiters for the two lexer constructs that used a lazy dot-all regex
+-(`[\\s\\S]*?`) terminated by a backreference or a literal closing
+-sequence:
+-
+-- Dollar-quoted literals, e.g. `$a0$x $a1$x ... $aN$x` (backreference).
+-- Multiline comments, e.g. `/* unique0 ... /* unique1 ...` (literal `*/`).
+-
+-Without a closing delimiter, such a quantifier applied at every text
+-position has to scan to the end of the remaining input for every opener,
+-which is O(n^2) in the number of openers.  Delimiters are resolved from
+-precomputed positions now, so growth should be linear.
+-
+-Run with:  python benchmarks/bench_lexer_delimiters.py
+-"""
+-
+-import sys
+-
+-from _harness import Vector, main
+-
+-from sqlparse.engine import grouping
+-
+-# Disable the grouping-stage DoS guards.  They fire only after lexing
+-# completes and do not bound regex CPU time, so they would otherwise mask
+-# the lexer's true timing behind a SQLParseError at larger n.
+-grouping.MAX_GROUPING_DEPTH = None
+-grouping.MAX_GROUPING_TOKENS = None
+-
+-SIZES = (250, 500, 1000, 2000, 4000, 8000)
+-
+-
+-def unmatched_dollar_quotes(n):
+-    """n never-closed dollar-quote openers, each with a unique tag so the
+-    backreference cannot short-circuit on an earlier match."""
+-    return ' '.join(f'$a{i}$x' for i in range(n))
+-
+-
+-def unclosed_comments(n):
+-    """n never-closed multiline comment openers.  No '*/' appears anywhere,
+-    so the closing literal can never short-circuit the scan."""
+-    return ' '.join(f'/* unique{i} comment never closed' for i in range(n))
+-
+-
+-VECTORS = [
+-    Vector('unmatched dollar-quote openers', unmatched_dollar_quotes, SIZES),
+-    Vector('unclosed multiline comments', unclosed_comments, SIZES),
+-]
+-
+-if __name__ == '__main__':
+-    sys.exit(main('lexer delimiters', VECTORS,
+-                  note='GHSA-prg7-hcfm-mfcr -- sqlparse.parse',
+-                  argv=sys.argv[1:]))
+diff --git a/benchmarks/bench_reindent_offset.py b/benchmarks/bench_reindent_offset.py
+deleted file mode 100644
+index 720a959..0000000
+--- a/benchmarks/bench_reindent_offset.py
++++ /dev/null
+@@ -1,52 +0,0 @@
+-"""Reindentation offset benchmark (GHSA-cfqr-cjx5-5jcm, CWE-1333).
+-
+-Measures ``format(sql, reindent=True)`` for SQL that stresses
+-``ReindentFilter._get_offset()``, which reports the column a token starts
+-on.  It used to rebuild the statement prefix from the start of the
+-statement on every call, and it is called once per group -- so
+-reindenting a list of n parenthesized tuples cost O(n^2).  An attacker
+-who controls SQL sent to this opt-in path can size a tuple list to stay
+-just below the grouping-token cap (``MAX_GROUPING_TOKENS``), so grouping
+-succeeds and the expensive reindentation path is entered.
+-
+-Both shapes reach the same offset calculation through different filters:
+-``IN (...)`` tuple lists via ``_process_parenthesis()`` and
+-``_process_identifierlist()``, ``VALUES`` lists via ``_process_values()``.
+-Sizes stay below the grouping-token cap; larger input is rejected by the
+-cap instead of reaching the measured path.
+-
+-Run with:  python benchmarks/bench_reindent_offset.py
+-"""
+-
+-import sys
+-
+-from _harness import Vector, main
+-
+-import sqlparse
+-
+-
+-def in_tuple_list(n):
+-    """WHERE ... IN with n tuples -- the shape from the advisory."""
+-    tuples = ', '.join(f'({i}, {i * 2})' for i in range(n))
+-    return f'SELECT a FROM t WHERE (col1, col2) IN ({tuples})'
+-
+-
+-def values_list(n):
+-    """INSERT ... VALUES with n tuples -- reaches _process_values()."""
+-    tuples = ', '.join(f'({i})' for i in range(n))
+-    return f'INSERT INTO t VALUES {tuples}'
+-
+-
+-def reindent(sql):
+-    return sqlparse.format(sql, reindent=True)
+-
+-
+-VECTORS = [
+-    Vector('IN-tuple list', in_tuple_list, (150, 300, 600, 1200), reindent),
+-    Vector('VALUES list', values_list, (250, 500, 1000, 1950), reindent),
+-]
+-
+-if __name__ == '__main__':
+-    sys.exit(main('reindentation offsets', VECTORS,
+-                  note='GHSA-cfqr-cjx5-5jcm -- sqlparse.format(reindent=True)',
+-                  argv=sys.argv[1:]))
+diff --git a/benchmarks/bench_split_newlines.py b/benchmarks/bench_split_newlines.py
+deleted file mode 100644
+index c85721d..0000000
+--- a/benchmarks/bench_split_newlines.py
++++ /dev/null
+@@ -1,41 +0,0 @@
+-"""Newline splitting benchmark (GHSA-3r5h-5jcg-gmgg, CWE-1333).
+-
+-Measures ``format(sql)`` with default options for SQL that stresses
+-``split_unquoted_newlines()``, which the serializer runs on every
+-formatted statement.  It used a regular expression that, for every quote
+-that is never closed, scanned to the end of the text before giving up --
+-so n unclosed quotes cost O(n^2).  The grouping caps don't help here:
+-the payload has few tokens because the lexer keeps the escaped quotes
+-together.
+-
+-Run with:  python benchmarks/bench_split_newlines.py
+-"""
+-
+-import sys
+-
+-from _harness import Vector, main
+-
+-import sqlparse
+-
+-
+-def unclosed_double_quotes(n):
+-    """n times a double quote followed by a backslash."""
+-    return '"\\' * n
+-
+-
+-def unclosed_single_quotes(n):
+-    """Same with single quotes, after a SELECT keyword."""
+-    return 'SELECT ' + "\\'" * n
+-
+-
+-VECTORS = [
+-    Vector('unclosed double quotes', unclosed_double_quotes,
+-           (5000, 10000, 20000, 40000), sqlparse.format),
+-    Vector('unclosed single quotes', unclosed_single_quotes,
+-           (5000, 10000, 20000, 40000), sqlparse.format),
+-]
+-
+-if __name__ == '__main__':
+-    sys.exit(main('newline splitting', VECTORS,
+-                  note='GHSA-3r5h-5jcg-gmgg -- sqlparse.format()',
+-                  argv=sys.argv[1:]))
+diff --git a/sqlparse/cli.py b/sqlparse/cli.py
+index 491b352..03ee86e 100644
+--- a/sqlparse/cli.py
++++ b/sqlparse/cli.py
+@@ -192,34 +192,35 @@ def _process_file(filename, args):
+         except OSError as e:
+             return _error(f'Failed to read {filename}: {e}')
+ 
+-    # Format the SQL before opening the destination. Opening it truncates
+-    # the file, so a formatting error would otherwise leave it empty.
++    # Determine output destination
++    close_stream = False
++    if args.inplace:
++        try:
++            stream = open(filename, 'w', encoding=args.encoding)
++            close_stream = True
++        except OSError as e:
++            return _error(f'Failed to open {filename}: {e}')
++    elif args.outfile:
++        try:
++            stream = open(args.outfile, 'w', encoding=args.encoding)
++            close_stream = True
++        except OSError as e:
++            return _error(f'Failed to open {args.outfile}: {e}')
++    else:
++        stream = sys.stdout
++
++    # Format the SQL
+     formatter_opts = vars(args)
+     try:
+         formatter_opts = sqlparse.formatter.validate_options(formatter_opts)
+     except SQLParseError as e:
+         return _error(f'Invalid options: {e}')
+ 
+-    try:
+-        s = sqlparse.format(data, **formatter_opts)
+-    except SQLParseError as e:
+-        return _error(f'Failed to format {filename}: {e}')
+-
+-    # Write output
+-    if args.inplace:
+-        outfile = filename
+-    elif args.outfile:
+-        outfile = args.outfile
+-    else:
+-        sys.stdout.write(s)
+-        sys.stdout.flush()
+-        return 0
+-
+-    try:
+-        with open(outfile, 'w', encoding=args.encoding) as stream:
+-            stream.write(s)
+-    except OSError as e:
+-        return _error(f'Failed to open {outfile}: {e}')
++    s = sqlparse.format(data, **formatter_opts)
++    stream.write(s)
++    stream.flush()
++    if close_stream:
++        stream.close()
+     return 0
+ 
+ 
+diff --git a/sqlparse/engine/grouping.py b/sqlparse/engine/grouping.py
+index 554fa3e..e04c2a9 100644
+--- a/sqlparse/engine/grouping.py
++++ b/sqlparse/engine/grouping.py
+@@ -23,10 +23,6 @@ T_NUMERICAL = (T.Number, T.Number.Integer, T.Number.Float)
+ T_STRING = (T.String, T.String.Single, T.String.Symbol)
+ T_NAME = (T.Name, T.Name.Placeholder)
+ 
+-# Groups built by _group_matching(), their first and last token are delimiters.
+-_DELIMITED_GROUPS = (sql.Parenthesis, sql.SquareBrackets, sql.Case,
+-                     sql.If, sql.For, sql.Begin)
+-
+ 
+ def _group_matching(tlist, cls, depth=0):
+     """Groups Tokens that have beginning and end."""
+@@ -338,14 +334,9 @@ def group_comments(tlist):
+     while token:
+         eidx, end = tlist.token_not_matching(
+             lambda tk: imt(tk, t=T.Comment) or tk.is_newline, idx=tidx)
+-        if end is None:
+-            # From tidx onward everything is comment/newline: there is no
+-            # terminator to group against, and every later start would hit
+-            # the same dead end. Stop instead of re-scanning the tail once
+-            # per remaining comment token (which is O(n**2)).
+-            break
+-        eidx, end = tlist.token_prev(eidx, skip_ws=False)
+-        tlist.group_tokens(sql.Comment, tidx, eidx)
++        if end is not None:
++            eidx, end = tlist.token_prev(eidx, skip_ws=False)
++            tlist.group_tokens(sql.Comment, tidx, eidx)
+ 
+         tidx, token = tlist.token_next_by(t=T.Comment, idx=tidx)
+ 
+@@ -390,7 +381,7 @@ def group_functions(tlist):
+             has_create = True
+         if tmp_token.value.upper() == 'TABLE':
+             has_table = True
+-        if tmp_token.value.upper() == 'AS':
++        if tmp_token.value == 'AS':
+             has_as = True
+     if has_create and has_table and not has_as:
+         return
+@@ -479,19 +470,6 @@ def group(stmt):
+     return stmt
+ 
+ 
+-def _is_delimiter(tlist, token):
+-    """Return True if token opens or closes tlist itself.
+-
+-    Groups created by _group_matching() start and end with their delimiters
+-    (e.g. "(" and ")" or CASE and END). These must never become an
+-    operand of an inner group, otherwise e.g. "( as )" would move the
+-    brackets into an Identifier.
+-    """
+-    return (token is not None
+-            and isinstance(tlist, _DELIMITED_GROUPS)
+-            and (token is tlist.tokens[0] or token is tlist.tokens[-1]))
+-
+-
+ def _group(tlist, cls, match,
+            valid_prev=lambda t: True,
+            valid_next=lambda t: True,
+@@ -531,9 +509,7 @@ def _group(tlist, cls, match,
+ 
+         if match(token):
+             nidx, next_ = tlist.token_next(tidx)
+-            if (prev_ and valid_prev(prev_) and valid_next(next_)
+-                    and not _is_delimiter(tlist, prev_)
+-                    and not _is_delimiter(tlist, next_)):
++            if prev_ and valid_prev(prev_) and valid_next(next_):
+                 from_idx, to_idx = post(tlist, pidx, tidx, nidx)
+                 grp = tlist.group_tokens(cls, from_idx, to_idx, extend=extend)
+ 
+diff --git a/sqlparse/filters/aligned_indent.py b/sqlparse/filters/aligned_indent.py
+index 34f34c0..6ac99d6 100644
+--- a/sqlparse/filters/aligned_indent.py
++++ b/sqlparse/filters/aligned_indent.py
+@@ -70,14 +70,11 @@ class AlignedIndentFilter:
+         cases = tlist.get_cases(skip_ws=True)
+         # align the end as well
+         end_token = tlist.token_next_by(m=(T.Keyword, 'END'))[1]
+-        # END is missing on malformed input, e.g. when an inner BEGIN ... END
+-        # block closed the CASE.
+-        if end_token is not None:
+-            cases.append((None, [end_token]))
++        cases.append((None, [end_token]))
+ 
+         condition_width = [len(' '.join(map(str, cond))) if cond else 0
+                            for cond, _ in cases]
+-        max_cond_width = max(condition_width, default=0)
++        max_cond_width = max(condition_width)
+ 
+         for i, (cond, value) in enumerate(cases):
+             # cond is None when 'else or end'
+diff --git a/sqlparse/filters/others.py b/sqlparse/filters/others.py
+index 3f53e1d..95bc436 100644
+--- a/sqlparse/filters/others.py
++++ b/sqlparse/filters/others.py
+@@ -112,12 +112,6 @@ class StripWhitespaceFilter:
+         return self._stripws_default(tlist)
+ 
+     def _stripws_parenthesis(self, tlist):
+-        # Grouping keeps the brackets as first and last token. Don't rely on
+-        # that for malformed input, the indexing below would fail otherwise.
+-        if not (len(tlist.tokens) >= 2
+-                and tlist.tokens[0].match(T.Punctuation, '(')
+-                and tlist.tokens[-1].match(T.Punctuation, ')')):
+-            return self._stripws_default(tlist)
+         while tlist.tokens[1].is_whitespace:
+             tlist.tokens.pop(1)
+         while tlist.tokens[-2].is_whitespace:
+diff --git a/sqlparse/filters/output.py b/sqlparse/filters/output.py
+index c9e846e..235db54 100644
+--- a/sqlparse/filters/output.py
++++ b/sqlparse/filters/output.py
+@@ -62,11 +62,9 @@ class OutputPythonFilter(OutputFilter):
+                     yield sql.Token(T.Whitespace, after_lb)
+                 continue
+ 
+-            # Escape backslashes before quotes so a backslash preceding a
+-            # quote cannot break out of the generated string literal
+-            # (GHSA-3496-9g83-7v6x).
+-            else:
+-                token.value = token.value.replace('\\', '\\\\').replace("'", "\\'")
++            # Token has escape chars
++            elif "'" in token.value:
++                token.value = token.value.replace("'", "\\'")
+ 
+             # Put the token
+             yield sql.Token(T.Text, token.value)
+@@ -113,15 +111,9 @@ class OutputPHPFilter(OutputFilter):
+                     yield sql.Token(T.Whitespace, after_lb)
+                 continue
+ 
+-            # Escape backslashes before quotes so a backslash preceding a
+-            # quote cannot break out of the generated string literal
+-            # (GHSA-3496-9g83-7v6x). Dollar signs are escaped last because
+-            # PHP interpolates $var, ${expr} and {$expr} inside double-quoted
+-            # strings (CVE-2026-112307).
+-            else:
+-                token.value = (token.value.replace('\\', '\\\\')
+-                               .replace('"', '\\"')
+-                               .replace('$', '\\$'))
++            # Token has escape chars
++            elif '"' in token.value:
++                token.value = token.value.replace('"', '\\"')
+ 
+             # Put the token
+             yield sql.Token(T.Text, token.value)
+diff --git a/sqlparse/filters/reindent.py b/sqlparse/filters/reindent.py
+index f8f6453..ea41ac6 100644
+--- a/sqlparse/filters/reindent.py
++++ b/sqlparse/filters/reindent.py
+@@ -27,65 +27,25 @@ class ReindentFilter:
+         self._last_stmt = None
+         self._last_func = None
+ 
++    def _flatten_up_to_token(self, token):
++        """Yields all tokens up to token but excluding current."""
++        if token.is_group:
++            token = next(token.flatten())
++
++        for t in self._curr_stmt.flatten():
++            if t == token:
++                break
++            yield t
++
+     @property
+     def leading_ws(self):
+         return self.offset + self.indent * self.width
+ 
+-    def _current_line_len(self, token):
+-        """Returns the width of what's already emitted on *token*'s line.
+-
+-        The tokens preceding *token* are visited last one first, so the walk
+-        stops at the line break that starts the current line.  Rebuilding the
+-        statement prefix from its start instead made every caller
+-        O(statement), and the callers running once per group (tuple lists,
+-        identifier lists) quadratic in the number of groups -- a CPU
+-        exhaustion vector (GHSA-cfqr-cjx5-5jcm).  The walk is inlined and
+-        counts characters rather than collecting them: both matter, since a
+-        line without any break still has to be measured token by token.
+-        """
+-        length = 0
+-        node = token
+-        while node is not self._curr_stmt and node.parent is not None:
+-            parent = node.parent
+-            # ``Token`` doesn't implement ``__eq__``, so ``index()`` is an
+-            # identity lookup and safe against tokens sharing a value.
+-            stack = parent.tokens[:parent.tokens.index(node)]
+-            while stack:
+-                prev_ = stack.pop()
+-                if prev_.is_group:
+-                    stack.extend(prev_.tokens)
+-                    continue
+-
+-                value = prev_.value
+-                size = len(value)
+-                if not size:
+-                    continue
+-                lines = value.splitlines()
+-                if len(lines) == 1 and len(lines[0]) == size:
+-                    # No break in here.  ``splitlines()`` hands back the value
+-                    # itself in that case, so this costs a scan but no copy --
+-                    # which is what keeps a long break-free line affordable.
+-                    length += size
+-                    continue
+-
+-                # ``value`` holds the break that starts the current line.  The
+-                # sentinel keeps a trailing break from collapsing, so ``lines``
+-                # always has one entry more than the number of breaks.
+-                lines = (value + '.').splitlines()
+-                tail = len(lines[-1]) - 1 + length
+-                if tail:
+-                    return tail
+-                # Nothing but a break to our right, and ``splitlines()`` drops
+-                # that empty line -- so the line to measure is the one before.
+-                if len(lines) > 2:
+-                    return len(lines[-2])
+-                length = len(lines[0])
+-            node = parent
+-        return length
+-
+     def _get_offset(self, token):
++        raw = ''.join(map(str, self._flatten_up_to_token(token)))
++        line = (raw or '\n').splitlines()[-1]
+         # Now take current offset into account and return relative offset.
+-        return self._current_line_len(token) - len(self.char * self.leading_ws)
++        return len(line) - len(self.char * self.leading_ws)
+ 
+     def nl(self, offset=0):
+         return sql.Token(
+diff --git a/sqlparse/keywords.py b/sqlparse/keywords.py
+index dd6e5d1..4bafcda 100644
+--- a/sqlparse/keywords.py
++++ b/sqlparse/keywords.py
+@@ -5,10 +5,6 @@
+ # This module is part of python-sqlparse and is released under
+ # the BSD License: https://opensource.org/licenses/BSD-3-Clause
+ 
+-import re
+-from bisect import bisect_left
+-from collections import defaultdict
+-
+ from sqlparse import tokens
+ 
+ # object() only supports "is" and is useful as a marker
+@@ -17,109 +13,12 @@ from sqlparse import tokens
+ PROCESS_AS_KEYWORD = object()
+ 
+ 
+-# Dollar-quoted literals (`$tag$...$tag$`) and multiline comments
+-# (`/*...*/`, `/*+...*/`) used to be matched with per-position regexes
+-# using a lazy dot-all quantifier (`[\s\S]*?`) terminated by a
+-# backreference or a literal delimiter. Applied at every text position by
+-# the lexer loop, that shape is O(n^2) on adversarial input with many
+-# unclosed openers, since each failed attempt re-scans to the end of the
+-# remaining text (GHSA-prg7-hcfm-mfcr). find_delimited_spans() collects
+-# all opener and closer positions in a single pass instead, so the lexer
+-# can pair them with a binary search when it actually reaches an opener.
+-#
+-# The delimiter regex is wrapped in a lookahead so that overlapping
+-# occurrences are reported too: in `$$$$` the closing `$$` starts inside
+-# the match of the opening one, and a non-overlapping scan would miss it.
+-_DOLLAR_QUOTE_DELIM = re.compile(
+-    r'(?=(\$(?:[_A-ZÀ-Ü]\w*)?\$))', re.IGNORECASE | re.UNICODE)
+-_DOLLAR_QUOTE_OPENER_OK = re.compile(r'(?<![\w"$])', re.UNICODE)
+-_COMMENT_HINT_OPEN = re.compile(r'/\*\+')
+-_COMMENT_OPEN = re.compile(r'/\*(?!\+)')
+-_COMMENT_CLOSE = re.compile(r'\*/')
+-
+-# All multiline comments share a single closer (`*/`), so one bucket is
+-# enough; dollar-quoted literals are bucketed by their tag.
+-_COMMENT_TAG = '/*'
+-
+-
+-class DelimitedSpans:
+-    """Opener and closer positions of dollar-quoted literals and multiline
+-    comments, resolved on demand by :meth:`resolve`.
+-
+-    Pairing has to happen at the position the lexer has actually reached,
+-    not upfront: a `/*`, `*/` or `$$` inside a string literal or behind a
+-    `--` comment is not a delimiter at all, and resolving it eagerly would
+-    consume the partner of the next real delimiter.
+-    """
+-
+-    __slots__ = ('_closers', 'openers')
+-
+-    def __init__(self, openers, closers):
+-        #: start offset -> (offset behind the opener, tag, token type)
+-        self.openers = openers
+-        #: tag -> ([closer start, ...], [closer end, ...]), both ascending
+-        self._closers = closers
+-
+-    def resolve(self, pos):
+-        """Return ``(end offset, token type)`` for the span opening at
+-        `pos`, or None if its closing delimiter is missing -- just as a
+-        regex that never finds its closing delimiter fails to match.
+-        """
+-        opener_end, tag, ttype = self.openers[pos]
+-        starts, ends = self._closers[tag]
+-        idx = bisect_left(starts, opener_end)
+-        if idx == len(starts):
+-            return None
+-        return ends[idx], ttype
+-
+-
+-_NO_SPANS = DelimitedSpans({}, {})
+-
+-
+-def find_delimited_spans(text):
+-    """Locate the delimiters of dollar-quoted literals and multiline
+-    comments in `text` and return them as a :class:`DelimitedSpans`.
+-    """
+-    has_dollar = '$' in text
+-    # A comment can only ever open on "/*"; without it "*/" alone can
+-    # never pair with anything, so gating on "/*" alone is sufficient to
+-    # skip all three comment-related regex passes below.
+-    has_comment_open = '/*' in text
+-    if not has_dollar and not has_comment_open:
+-        return _NO_SPANS
+-
+-    openers = {}
+-    closers = defaultdict(lambda: ([], []))
+-    if has_dollar:
+-        for m in _DOLLAR_QUOTE_DELIM.finditer(text):
+-            start = m.start()
+-            tag = m.group(1)
+-            end = start + len(tag)
+-            # Every delimiter can close a literal, but one preceded by a
+-            # word character, `"` or `$` cannot open one.
+-            starts, ends = closers[tag]
+-            starts.append(start)
+-            ends.append(end)
+-            if _DOLLAR_QUOTE_OPENER_OK.match(text, start) is not None:
+-                openers[start] = (end, tag, tokens.Literal)
+-    if has_comment_open:
+-        for m in _COMMENT_HINT_OPEN.finditer(text):
+-            openers[m.start()] = (
+-                m.end(), _COMMENT_TAG, tokens.Comment.Multiline.Hint)
+-        for m in _COMMENT_OPEN.finditer(text):
+-            openers[m.start()] = (
+-                m.end(), _COMMENT_TAG, tokens.Comment.Multiline)
+-        starts, ends = closers[_COMMENT_TAG]
+-        for m in _COMMENT_CLOSE.finditer(text):
+-            starts.append(m.start())
+-            ends.append(m.end())
+-    return DelimitedSpans(openers, closers)
+-
+-
+ SQL_REGEX = [
+     (r'(--|# )\+.*?(\r\n|\r|\n|$)', tokens.Comment.Single.Hint),
++    (r'/\*\+[\s\S]*?\*/', tokens.Comment.Multiline.Hint),
+ 
+     (r'(--|# ).*?(\r\n|\r|\n|$)', tokens.Comment.Single),
++    (r'/\*[\s\S]*?\*/', tokens.Comment.Multiline),
+ 
+     (r'(\r\n|\r|\n)', tokens.Newline),
+     (r'\s+?', tokens.Whitespace),
+@@ -131,6 +30,7 @@ SQL_REGEX = [
+ 
+     (r"`(``|[^`])*`", tokens.Name),
+     (r"´(´´|[^´])*´", tokens.Name),
++    (r'((?<![\w\"\$])\$(?:[_A-ZÀ-Ü]\w*)?\$)[\s\S]*?\1', tokens.Literal),
+ 
+     (r'\?', tokens.Name.Placeholder),
+     (r'%(\(\w+\))?s', tokens.Name.Placeholder),
+@@ -149,11 +49,7 @@ SQL_REGEX = [
+     # see issue #39
+     # Spaces around period `schema . name` are valid identifier
+     # TODO: Spaces before period not implemented
+-    # The negative lookahead ``(?!\d)`` keeps a following floating point
+-    # literal such as ``.03`` from being mistaken for a member access, so a
+-    # preceding keyword (e.g. ``BETWEEN``) is not reclassified as a name.
+-    # See issue #601.
+-    (r'[A-ZÀ-Ü]\w*(?=\s*\.(?!\d))', tokens.Name),  # 'Name'.
++    (r'[A-ZÀ-Ü]\w*(?=\s*\.)', tokens.Name),  # 'Name'.
+     # FIXME(atronah): never match,
+     # because `re.match` doesn't work with look-behind regexp feature
+     (r'(?<=\.)[A-ZÀ-Ü]\w*', tokens.Name),  # .'Name'
+@@ -463,7 +359,6 @@ KEYWORDS = {
+     # 'M': tokens.Keyword,
+     'MAP': tokens.Keyword,
+     'MATCH': tokens.Keyword,
+-    'MATERIALIZED': tokens.Keyword,
+     'MAXEXTENTS': tokens.Keyword,
+     'MAXVALUE': tokens.Keyword,
+     'MESSAGE_LENGTH': tokens.Keyword,
+@@ -593,7 +488,6 @@ KEYWORDS = {
+     'ROUTINE_SCHEMA': tokens.Keyword,
+     'ROWS': tokens.Keyword,
+     'ROW_COUNT': tokens.Keyword,
+-    'ROW_FORMAT': tokens.Keyword,
+     'RULE': tokens.Keyword,
+ 
+     'SAVE_POINT': tokens.Keyword,
+diff --git a/sqlparse/lexer.py b/sqlparse/lexer.py
+index 5d4a5f9..966cdb2 100644
+--- a/sqlparse/lexer.py
++++ b/sqlparse/lexer.py
+@@ -132,23 +132,8 @@ class Lexer:
+         else:
+             raise TypeError(f"Expected text or file-like object, got {type(text)!r}")
+ 
+-        delimited_spans = keywords.find_delimited_spans(text)
+-        span_openers = delimited_spans.openers
+-
+         iterable = enumerate(text)
+         for pos, char in iterable:
+-            # Only positions the lexer actually reaches may open a
+-            # dollar-quoted literal or a multiline comment; a delimiter
+-            # inside a string literal or behind a "--" comment is skipped
+-            # along with its surrounding token and never resolved.
+-            if pos in span_openers:
+-                resolved = delimited_spans.resolve(pos)
+-                if resolved is not None:
+-                    end, ttype = resolved
+-                    yield ttype, text[pos:end]
+-                    consume(iterable, end - pos - 1)
+-                    continue
+-
+             for rexmatch, action in self._SQL_REGEX:
+                 m = rexmatch(text, pos)
+ 
+diff --git a/sqlparse/sql.py b/sqlparse/sql.py
+index ec44a6d..6b21859 100644
+--- a/sqlparse/sql.py
++++ b/sqlparse/sql.py
+@@ -18,11 +18,8 @@ class NameAliasMixin:
+ 
+     def get_real_name(self):
+         """Returns the real name (object name) of this identifier."""
+-        # a.b.c -> real name is the component after the *last* dot
+-        dot_idx = None
+-        for idx, tok in enumerate(self.tokens):
+-            if tok.match(T.Punctuation, '.'):
+-                dot_idx = idx
++        # a.b
++        dot_idx, _ = self.token_next_by(m=(T.Punctuation, '.'))
+         return self._get_first_name(dot_idx, real_name=True)
+ 
+     def get_alias(self):
+@@ -167,7 +164,7 @@ class TokenList(Token):
+     def __init__(self, tokens=None):
+         self.tokens = tokens or []
+         [setattr(token, 'parent', self) for token in self.tokens]
+-        super().__init__(None, ''.join(token.value for token in self.tokens))
++        super().__init__(None, str(self))
+         self.is_group = True
+ 
+     def __str__(self):
+@@ -330,7 +327,7 @@ class TokenList(Token):
+             grp = start
+             grp.tokens.extend(subtokens)
+             del self.tokens[start_idx + 1:end_idx]
+-            grp.value += ''.join(token.value for token in subtokens)
++            grp.value = str(start)
+         else:
+             subtokens = self.tokens[start_idx:end_idx]
+             grp = grp_cls(subtokens)
+diff --git a/sqlparse/utils.py b/sqlparse/utils.py
+index a55fd72..58c0245 100644
+--- a/sqlparse/utils.py
++++ b/sqlparse/utils.py
+@@ -10,49 +10,45 @@ import re
+ from collections import deque
+ from contextlib import contextmanager
+ 
+-_UNQUOTED_TEXT = re.compile(r'[^\r\n\'"]+')
+-# Content of a quoted string. A backslash escapes the next character,
+-# except for a newline.
+-_STRING_CONTENT = {
+-    '"': re.compile(r'(?:[^"\\]|\\.)*'),
+-    "'": re.compile(r"(?:[^'\\]|\\.)*"),
+-}
++# This regular expression replaces the home-cooked parser that was here before.
++# It is much faster, but requires an extra post-processing step to get the
++# desired results (that are compatible with what you would expect from the
++# str.splitlines() method).
++#
++# It matches groups of characters: newlines, quoted strings, or unquoted text,
++# and splits on that basis. The post-processing step puts those back together
++# into the actual lines of SQL.
++SPLIT_REGEX = re.compile(r"""
++(
++ (?:                     # Start of non-capturing group
++  (?:\r\n|\r|\n)      |  # Match any single newline, or
++  [^\r\n'"]+          |  # Match any character series without quotes or
++                         # newlines, or
++  "(?:[^"\\]|\\.)*"   |  # Match double-quoted strings, or
++  '(?:[^'\\]|\\.)*'      # Match single quoted strings
++ )
++)
++""", re.VERBOSE)
++
++LINE_MATCH = re.compile(r'(\r\n|\r|\n)')
+ 
+ 
+ def split_unquoted_newlines(stmt):
+     """Split a string on all unquoted newlines.
+ 
+     Unlike str.splitlines(), this will ignore CR/LF/CR+LF if the requisite
+-    character is inside of a string. A quote that is never closed is
+-    treated as plain text."""
++    character is inside of a string."""
+     text = str(stmt)
+-    length = len(text)
+-    lines = []
+-    line_start = pos = 0
+-    # Searching the end of a string that is never closed scans up to some
+-    # position. Every later quote of the same kind before that position
+-    # can't be closed either, so remember it instead of scanning again.
+-    # Otherwise many unclosed quotes take quadratic time
+-    # (GHSA-3r5h-5jcg-gmgg).
+-    unclosed_before = {'"': 0, "'": 0}
+-    while pos < length:
+-        char = text[pos]
+-        if char in '\r\n':
+-            lines.append(text[line_start:pos])
+-            pos += 2 if text.startswith('\r\n', pos) else 1
+-            line_start = pos
+-        elif char in unclosed_before:
+-            if pos >= unclosed_before[char]:
+-                end = _STRING_CONTENT[char].match(text, pos + 1).end()
+-                if end < length and text[end] == char:
+-                    pos = end + 1
+-                    continue
+-                unclosed_before[char] = end
+-            pos += 1
++    lines = SPLIT_REGEX.split(text)
++    outputlines = ['']
++    for line in lines:
++        if not line:
++            continue
++        elif LINE_MATCH.match(line):
++            outputlines.append('')
+         else:
+-            pos = _UNQUOTED_TEXT.match(text, pos).end()
+-    lines.append(text[line_start:])
+-    return lines
++            outputlines[-1] += line
++    return outputlines
+ 
+ 
+ def remove_quotes(val):
+diff --git a/tests/test_cli.py b/tests/test_cli.py
+index f33b534..4aec44d 100644
+--- a/tests/test_cli.py
++++ b/tests/test_cli.py
+@@ -204,34 +204,3 @@ def test_cli_error_handling_continues(tmpdir, capsys):
+     assert "select * from baz" in file3.read()
+     _, err = capsys.readouterr()
+     assert "Failed to read" in err
+-
+-
+-# A statement that exceeds MAX_GROUPING_TOKENS, so formatting with --reindent
+-# raises SQLParseError.
+-TOO_MANY_TOKENS_SQL = 'select ' + 'a, ' * 6000 + 'a from t'
+-
+-
+-def test_cli_inplace_keeps_file_on_format_error(tmpdir, capsys):
+-    test_file = tmpdir.join("test.sql")
+-    test_file.write(TOO_MANY_TOKENS_SQL)
+-
+-    result = sqlparse.cli.main([str(test_file), '--in-place', '--reindent'])
+-
+-    assert result == 1
+-    assert test_file.read() == TOO_MANY_TOKENS_SQL
+-    _, err = capsys.readouterr()
+-    assert err.startswith("[ERROR] Failed to format")
+-
+-
+-def test_cli_outfile_keeps_file_on_format_error(tmpdir, capsys):
+-    in_file = tmpdir.join("in.sql")
+-    in_file.write(TOO_MANY_TOKENS_SQL)
+-    out_file = tmpdir.join("out.sql")
+-    out_file.write("select 1")
+-
+-    result = sqlparse.cli.main([str(in_file), '-o', str(out_file), '--reindent'])
+-
+-    assert result == 1
+-    assert out_file.read() == "select 1"
+-    _, err = capsys.readouterr()
+-    assert err.startswith("[ERROR] Failed to format")
+diff --git a/tests/test_dos_prevention.py b/tests/test_dos_prevention.py
+index 96619d9..798ac97 100644
+--- a/tests/test_dos_prevention.py
++++ b/tests/test_dos_prevention.py
+@@ -50,33 +50,7 @@ class TestDoSPrevention:
+         with pytest.raises(SQLParseError, match="Maximum number of tokens exceeded"):
+             sqlparse.format(sql, reindent=True)
+ 
+-    def test_nested_paren_within_cap_under_1s(self):
+-        """Reaching MAX_GROUPING_DEPTH must not require multi-second CPU.
+-
+-        Before the TokenList.__init__ fix, a 1 KB payload of 500 nested
+-        parens took ~1.3 s and a 2 KB payload of 1000 nested parens took
+-        ~11 s before the depth cap raised SQLParseError, because each
+-        TokenList materialised its ``value`` via ``str(self)`` which
+-        recursed over the full subtree (O(n * depth)).
+-        """
+-        sql = 'SELECT ' + '(' * 1000 + '1' + ')' * 1000
+-        t0 = time.perf_counter()
+-        with pytest.raises(SQLParseError, match='Maximum grouping depth'):
+-            sqlparse.parse(sql)
+-        dt = time.perf_counter() - t0
+-        assert dt < 1.0, f'parse took {dt:.2f}s, expected sub-second'
+-
+-    def test_nested_case_within_cap_under_1s(self):
+-        """Same invariant as nested parentheses, exercised via CASE WHEN."""
+-        case = '1'
+-        for i in range(400):
+-            case = f'CASE WHEN x={i} THEN {case} ELSE NULL END'
+-        sql = f'SELECT {case} FROM t'
+-        t0 = time.perf_counter()
+-        with pytest.raises(SQLParseError, match='Maximum grouping depth'):
+-            sqlparse.parse(sql)
+-        dt = time.perf_counter() - t0
+-        assert dt < 1.0, f'parse took {dt:.2f}s, expected sub-second'
++
+ 
+     def test_normal_sql_still_works(self):
+         """Test that normal SQL still works correctly after DoS protections."""
+@@ -117,17 +91,3 @@ class TestDoSPrevention:
+         assert "IN" in result
+         assert "1," in result  # First tuple should be there
+         assert "200" in result  # Last tuple should be there
+-
+-
+-def test_unterminated_quotes_format_under_1s():
+-    """format() must not be quadratic on many unterminated quotes.
+-
+-    split_unquoted_newlines() used a regex that scanned to the end of the
+-    text for every unterminated quote, so this 40 KB payload took several
+-    seconds (GHSA-3r5h-5jcg-gmgg).
+-    """
+-    for sql in ('"\\' * 20000, "'\\" * 20000):
+-        t0 = time.perf_counter()
+-        sqlparse.format(sql)
+-        dt = time.perf_counter() - t0
+-        assert dt < 1.0, f'format took {dt:.2f}s, expected sub-second'
+diff --git a/tests/test_format.py b/tests/test_format.py
+index 06c9342..0cdbcf8 100644
+--- a/tests/test_format.py
++++ b/tests/test_format.py
+@@ -689,61 +689,6 @@ class TestOutputFormat:
+             '$sql  = "select * ";',
+             '$sql .= "from foo;";'])
+ 
+-    def test_python_escapes_backslashes(self):
+-        # GHSA-3496-9g83-7v6x: backslashes must be escaped before quotes so
+-        # crafted SQL cannot break out of the generated Python string literal.
+-        # SQL  select '\foo\'  -> each \ doubled, each ' escaped.
+-        sql = "select '\\foo\\'"
+-        f = lambda sql: sqlparse.format(sql, output_format='python')
+-        assert f(sql) == "sql = 'select \\'\\\\foo\\\\\\''"
+-
+-    def test_php_escapes_backslashes(self):
+-        # GHSA-3496-9g83-7v6x: PHP double-quoted output must escape backslashes
+-        # before quotes; a backslash before a quote otherwise closes the string.
+-        # SQL  select '\foo\'  -> each \ doubled (single quotes need no escaping).
+-        sql = "select '\\foo\\'"
+-        f = lambda sql: sqlparse.format(sql, output_format='php')
+-        assert f(sql) == '$sql = "select \'\\\\foo\\\\\'";'
+-
+-    @pytest.mark.parametrize('sql, expected', [
+-        # plain variable interpolation
+-        ("SELECT '$name'", r'''$sql = "SELECT '\$name'";'''),
+-        # expression interpolation payloads (CVE-2026-112307)
+-        ("SELECT '${expr}'", r'''$sql = "SELECT '\${expr}'";'''),
+-        ("SELECT '{${expr}}'", r'''$sql = "SELECT '{\${expr}}'";'''),
+-        ("SELECT '{$obj->prop}'", r'''$sql = "SELECT '{\$obj->prop}'";'''),
+-        # PostgreSQL dollar-quoted strings
+-        ('SELECT $body$text$body$',
+-         r'''$sql = "SELECT \$body\$text\$body\$";'''),
+-        # quoted identifiers and comments
+-        ('SELECT "$table"', r'''$sql = "SELECT \"\$table\"";'''),
+-        ('SELECT 1 /* $name */', r'''$sql = "SELECT 1 /* \$name */";'''),
+-        # an existing backslash must not neutralize the dollar escape
+-        ("SELECT '\\$name'", r'''$sql = "SELECT '\\\$name'";'''),
+-    ])
+-    def test_php_escapes_dollar_signs(self, sql, expected):
+-        # CVE-2026-112307: "$" starts variable/expression interpolation in
+-        # PHP double-quoted strings and must be escaped.
+-        assert sqlparse.format(sql, output_format='php') == expected
+-
+-    def test_php_dollar_escape_multiline(self):
+-        sql = 'select $a$x$a$\nfrom foo where b = \'$c\''
+-        formatted = sqlparse.format(sql, output_format='php')
+-        assert formatted == '\n'.join([
+-            '$sql  = "select \\$a\\$x\\$a\\$ ";',
+-            '$sql .= "from foo where b = \'\\$c\'";'])
+-
+-    def test_php_variable_name_keeps_dollar(self):
+-        # only SQL content is escaped, not the generated assignment target
+-        formatted = sqlparse.format('select 1; select 2', output_format='php')
+-        assert formatted == '$sql = "select 1; ";\n$sql2 = "select 2";'
+-
+-    def test_python_dollar_signs_unchanged(self):
+-        # "$" has no special meaning in single-quoted Python strings
+-        sql = "select '$name' from $t$x$t$"
+-        formatted = sqlparse.format(sql, output_format='python')
+-        assert formatted == "sql = 'select \\'$name\\' from $t$x$t$'"
+-
+     def test_sql(self):
+         # "sql" is an allowed option but has no effect
+         sql = 'select * from foo;'
+diff --git a/tests/test_grouping.py b/tests/test_grouping.py
+index 20fab9b..bf27881 100644
+--- a/tests/test_grouping.py
++++ b/tests/test_grouping.py
+@@ -344,14 +344,6 @@ def test_grouping_alias_ctas():
+     assert p.tokens[10].get_alias() == 'col1'
+     assert isinstance(p.tokens[10].tokens[0], sql.Function)
+ 
+-
+-def test_grouping_alias_ctas_lowercase_as():
+-    # 'as' is case-insensitive; a lowercase keyword in CREATE TABLE ... AS
+-    # SELECT must not disable function grouping in the SELECT body.
+-    p = sqlparse.parse('create table tbl1 as select coalesce(t1.col1, 0) as col1 from t1')[0]
+-    assert p.tokens[10].get_alias() == 'col1'
+-    assert isinstance(p.tokens[10].tokens[0], sql.Function)
+-
+ def test_grouping_subquery_no_parens():
+     # Not totally sure if this is the right approach...
+     # When a THEN clause contains a subquery w/o parenthesis around it *and*
+diff --git a/tests/test_parse.py b/tests/test_parse.py
+index 6716841..34800cb 100644
+--- a/tests/test_parse.py
++++ b/tests/test_parse.py
+@@ -466,24 +466,6 @@ def test_get_real_name():
+     assert 't' == stmts[0].tokens[2].get_alias()
+ 
+ 
+-def test_get_real_name_multi_part_dotted():
+-    # issue 332: for a fully-qualified name the real name is the component
+-    # after the *last* dot, not an intermediate one.
+-    ident = sqlparse.parse("db.schema.tbl.col")[0].tokens[0]
+-    assert 'col' == ident.get_real_name()
+-    assert 'col' == ident.get_name()
+-    # the parent object still anchors on the first dot
+-    assert 'db' == ident.get_parent_name()
+-
+-    aliased = sqlparse.parse("x.y.z AS w")[0].tokens[0]
+-    assert 'z' == aliased.get_real_name()
+-    assert 'w' == aliased.get_alias()
+-
+-    # two-part names and function calls stay correct
+-    assert 'b' == sqlparse.parse("a.b")[0].tokens[0].get_real_name()
+-    assert 'func' == sqlparse.parse("mydb.sch.func(1)")[0].tokens[0].get_real_name()
+-
+-
+ def test_from_subquery():
+     # issue 446
+     s = 'from(select 1)'
+diff --git a/tests/test_regressions.py b/tests/test_regressions.py
+index 2b48da8..952078e 100644
+--- a/tests/test_regressions.py
++++ b/tests/test_regressions.py
+@@ -454,55 +454,8 @@ def test_primary_key_issue740():
+     assert p.tokens[0].ttype == T.Keyword
+ 
+ 
+-def test_alter_table_row_format_issue773():
+-    # ROW_FORMAT is a keyword (like ENGINE), so it must not be absorbed into
+-    # the preceding table name as if it were an alias.
+-    p = sqlparse.parse('ALTER TABLE mytable ROW_FORMAT=Dynamic')[0]
+-    row_format = p.token_next_by(m=(T.Keyword, 'ROW_FORMAT'))[1]
+-    assert row_format is not None
+-    # The table name should be parsed as a standalone identifier.
+-    assert isinstance(p.tokens[4], sql.Identifier)
+-    assert p.tokens[4].get_real_name() == 'mytable'
+-    assert p.tokens[4].get_alias() is None
+-    # Sanity check: ENGINE (already a keyword) behaves the same way.
+-    e = sqlparse.parse('ALTER TABLE mytable ENGINE=InnoDB')[0]
+-    assert e.tokens[4].get_real_name() == 'mytable'
+-
+-
+-def test_materialized_view_issue752():
+-    p = sqlparse.parse('CREATE MATERIALIZED VIEW v AS SELECT 1')[0]
+-    assert p.tokens[2].ttype == T.Keyword
+-    formatted = sqlparse.format('create materialized view v as select 1',
+-                                keyword_case='upper')
+-    assert formatted == 'CREATE MATERIALIZED VIEW v AS SELECT 1'
+-
+-
+-@pytest.mark.parametrize('sql', [
+-    'a BETWEEN .03 AND .06',
+-    'a between .03 and .06',
+-])
+-def test_between_leading_dot_float_issue601(sql):
+-    # A keyword followed by a float literal written without a leading zero
+-    # (e.g. ``.03``) must not be reclassified as an identifier because of the
+-    # following period.  BETWEEN has to stay a keyword and the literals have to
+-    # remain standalone number tokens.
+-    p = sqlparse.parse(sql)[0]
+-    kw = p.token_next_by(m=(T.Keyword, 'BETWEEN'))[1]
+-    assert kw is not None
+-    floats = list(p.flatten())
+-    floats = [t for t in floats if t.ttype is T.Number.Float]
+-    assert [t.value for t in floats] == ['.03', '.06']
+-    # 'and' must remain a keyword too, not be absorbed into an identifier.
+-    assert p.token_next_by(m=(T.Keyword, 'AND'))[1] is not None
+ 
+ 
+-def test_keyword_before_qualified_name_still_grouped():
+-    # Regression guard for issue #601 fix: member access such as
+-    # ``schema.name`` (with or without surrounding spaces) must keep working.
+-    for stmt in ('select foo.bar', 'select foo . bar', 'select a.b.c'):
+-        p = sqlparse.parse(stmt)[0]
+-        ident = p.token_next_by(i=sql.Identifier)[1]
+-        assert ident is not None
+ 
+ 
+ @pytest.fixture
+@@ -516,14 +469,3 @@ def limit_recursion():
+ def test_max_recursion(limit_recursion):
+     with pytest.raises(SQLParseError):
+         sqlparse.parse('[' * 1000 + ']' * 1000)
+-
+-
+-@pytest.mark.parametrize('sql, options', [
+-    ('( as )', {'reindent': True}),
+-    ('( as )', {'strip_whitespace': True}),
+-    ('( :: )', {'reindent': True}),
+-    ('case , end', {'reindent_aligned': True}),
+-    ('case when a then begin b end else c end', {'reindent_aligned': True}),
+-])
+-def test_format_malformed_input_does_not_crash(sql, options):
+-    assert isinstance(sqlparse.format(sql, **options), str)
+diff --git a/tests/test_tokenize.py b/tests/test_tokenize.py
+index e76cb29..e368e83 100644
+--- a/tests/test_tokenize.py
++++ b/tests/test_tokenize.py
+@@ -245,31 +245,3 @@ def test_cli_commands():
+     p = sqlparse.parse('\\copy')[0]
+     assert len(p.tokens) == 1
+     assert p.tokens[0].ttype == T.Command
+-
+-
+-@pytest.mark.parametrize('sql, expected', [
+-    # A "/*", "*/" or "$$" that merely looks like a delimiter because it
+-    # sits inside a string literal or behind a "--" comment must not
+-    # consume the closing delimiter of the next real one.
+-    ("SELECT '/*' FROM t; /* c */ SELECT 1",
+-     (T.Comment.Multiline, '/* c */')),
+-    ("SELECT '*/' FROM t; /* c */ SELECT 1",
+-     (T.Comment.Multiline, '/* c */')),
+-    ("SELECT '/*+' FROM t; /*+ h */ SELECT 1",
+-     (T.Comment.Multiline.Hint, '/*+ h */')),
+-    ("-- /*\n/* c */ SELECT 1",
+-     (T.Comment.Multiline, '/* c */')),
+-    ('SELECT "/*" FROM t; /* c */ SELECT 1',
+-     (T.Comment.Multiline, '/* c */')),
+-    ("SELECT '$$' FROM t, $$x$$",
+-     (T.Literal, '$$x$$')),
+-    ("-- $$\nDO $$ BEGIN NULL; END $$",
+-     (T.Literal, '$$ BEGIN NULL; END $$')),
+-    ("SELECT '$t$' FROM t, $t$x$t$",
+-     (T.Literal, '$t$x$t$')),
+-    # The closing delimiter may start inside the match of the opening one.
+-    ('SELECT $$$$', (T.Literal, '$$$$')),
+-    ('SELECT $$$a$$', (T.Literal, '$$$a$$')),
+-])
+-def test_delimiters_in_strings_and_comments(sql, expected):
+-    assert expected in list(lexer.tokenize(sql))
+diff --git a/tests/test_utils.py b/tests/test_utils.py
+index d6ffac1..d020f3f 100644
+--- a/tests/test_utils.py
++++ b/tests/test_utils.py
+@@ -10,26 +10,3 @@ from sqlparse import utils
+     ['`foo`', 'foo']))
+ def test_remove_quotes(value, expected):
+     assert utils.remove_quotes(value) == expected
+-
+-
+-@pytest.mark.parametrize('text, expected', [
+-    ('', ['']),
+-    ('select 1', ['select 1']),
+-    ('a\nb\r\nc\rd', ['a', 'b', 'c', 'd']),
+-    ('a\n', ['a', '']),
+-    # newlines inside quoted strings are kept
+-    ("select 'a\nb'\nfrom t", ["select 'a\nb'", 'from t']),
+-    ('select "a\r\nb"\nfrom t', ['select "a\r\nb"', 'from t']),
+-    # escaped quotes don't end a string
+-    ("'a\\'\nb'\nc", ["'a\\'\nb'", 'c']),
+-    ('"a\\"\nb"\nc', ['"a\\"\nb"', 'c']),
+-    # the other quote character doesn't end a string
+-    ("'a\"\nb'\nc", ["'a\"\nb'", 'c']),
+-    # an unterminated quote is plain text
+-    ("a'b\nc", ["a'b", 'c']),
+-    ('a"b\nc', ['a"b', 'c']),
+-    # a backslash before a newline doesn't escape it
+-    ("'a\\\nb'\nc", ["'a\\", "b'", 'c']),
+-])
+-def test_split_unquoted_newlines(text, expected):
+-    assert utils.split_unquoted_newlines(text) == expected

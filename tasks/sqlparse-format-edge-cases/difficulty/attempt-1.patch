@@ -1,0 +1,1469 @@
+diff --git a/sqlparse/cli.py b/sqlparse/cli.py
+index 03ee86e..0b0f183 100644
+--- a/sqlparse/cli.py
++++ b/sqlparse/cli.py
+@@ -180,47 +180,58 @@ def _process_file(filename, args):
+ 
+     # Read input
+     if filename == '-':  # read from stdin
+-        wrapper = TextIOWrapper(sys.stdin.buffer, encoding=args.encoding)
+         try:
+-            data = wrapper.read()
+-        finally:
+-            wrapper.detach()
++            wrapper = TextIOWrapper(sys.stdin.buffer, encoding=args.encoding)
++            try:
++                data = wrapper.read()
++            finally:
++                wrapper.detach()
++        except (OSError, UnicodeError, LookupError) as e:
++            return _error(f'Failed to read from stdin: {e}')
+     else:
+         try:
+             with open(filename, encoding=args.encoding) as f:
+                 data = ''.join(f.readlines())
+-        except OSError as e:
++        except (OSError, UnicodeError, LookupError) as e:
+             return _error(f'Failed to read {filename}: {e}')
+ 
+-    # Determine output destination
+-    close_stream = False
+-    if args.inplace:
+-        try:
+-            stream = open(filename, 'w', encoding=args.encoding)
+-            close_stream = True
+-        except OSError as e:
+-            return _error(f'Failed to open {filename}: {e}')
+-    elif args.outfile:
+-        try:
+-            stream = open(args.outfile, 'w', encoding=args.encoding)
+-            close_stream = True
+-        except OSError as e:
+-            return _error(f'Failed to open {args.outfile}: {e}')
+-    else:
+-        stream = sys.stdout
+-
+-    # Format the SQL
++    # Format the SQL before touching any output file, so that neither the
++    # input file (--in-place) nor the output file is lost if formatting
++    # fails.
+     formatter_opts = vars(args)
+     try:
+         formatter_opts = sqlparse.formatter.validate_options(formatter_opts)
+     except SQLParseError as e:
+         return _error(f'Invalid options: {e}')
+ 
+-    s = sqlparse.format(data, **formatter_opts)
+-    stream.write(s)
+-    stream.flush()
+-    if close_stream:
+-        stream.close()
++    try:
++        s = sqlparse.format(data, **formatter_opts)
++    except SQLParseError as e:
++        return _error(f'Failed to format {filename}: {e}')
++    except Exception as e:  # never lose data because of a bug
++        return _error(f'Failed to format {filename}: {e!r}')
++
++    # Write output
++    if args.inplace or args.outfile:
++        target = filename if args.inplace else args.outfile
++        try:
++            # make sure the result can be encoded before the file is
++            # truncated
++            s.encode(args.encoding)
++        except (UnicodeError, LookupError) as e:
++            return _error(f'Failed to encode output for {target}: {e}')
++        try:
++            stream = open(target, 'w', encoding=args.encoding)
++        except OSError as e:
++            return _error(f'Failed to open {target}: {e}')
++        try:
++            with stream:
++                stream.write(s)
++        except OSError as e:
++            return _error(f'Failed to write {target}: {e}')
++    else:
++        sys.stdout.write(s)
++        sys.stdout.flush()
+     return 0
+ 
+ 
+diff --git a/sqlparse/engine/grouping.py b/sqlparse/engine/grouping.py
+index e04c2a9..16b4e80 100644
+--- a/sqlparse/engine/grouping.py
++++ b/sqlparse/engine/grouping.py
+@@ -59,15 +59,26 @@ def _group_matching(tlist, cls, depth=0):
+             continue
+ 
+         if token.match(*cls.M_OPEN):
+-            opens.append(tidx)
++            # [index of the opening token, depth of nested groups]
++            opens.append([tidx, 0])
+ 
+         elif token.match(*cls.M_CLOSE):
+             try:
+-                open_idx = opens.pop()
++                open_idx, nested = opens.pop()
+             except IndexError:
+                 # this indicates invalid sql and unbalanced tokens.
+                 # instead of break, continue in case other "valid" groups exist
+                 continue
++            # Fail early on too deeply nested groups instead of building a
++            # huge tree first.
++            nesting = depth + nested + 1
++            if MAX_GROUPING_DEPTH is not None \
++                    and nesting > MAX_GROUPING_DEPTH:
++                raise SQLParseError(
++                    f"Maximum grouping depth exceeded ({MAX_GROUPING_DEPTH})."
++                )
++            if opens:
++                opens[-1][1] = max(opens[-1][1], nested + 1)
+             close_idx = tidx
+             tlist.group_tokens(cls, open_idx, close_idx)
+             tidx_offset += close_idx - open_idx
+@@ -334,9 +345,11 @@ def group_comments(tlist):
+     while token:
+         eidx, end = tlist.token_not_matching(
+             lambda tk: imt(tk, t=T.Comment) or tk.is_newline, idx=tidx)
+-        if end is not None:
+-            eidx, end = tlist.token_prev(eidx, skip_ws=False)
+-            tlist.group_tokens(sql.Comment, tidx, eidx)
++        if end is None:
++            # only comments and newlines follow, nothing more to group
++            break
++        eidx, end = tlist.token_prev(eidx, skip_ws=False)
++        tlist.group_tokens(sql.Comment, tidx, eidx)
+ 
+         tidx, token = tlist.token_next_by(t=T.Comment, idx=tidx)
+ 
+@@ -381,7 +394,7 @@ def group_functions(tlist):
+             has_create = True
+         if tmp_token.value.upper() == 'TABLE':
+             has_table = True
+-        if tmp_token.value == 'AS':
++        if tmp_token.is_keyword and tmp_token.normalized == 'AS':
+             has_as = True
+     if has_create and has_table and not has_as:
+         return
+@@ -470,6 +483,20 @@ def group(stmt):
+     return stmt
+ 
+ 
++_DELIMITED = (sql.Parenthesis, sql.SquareBrackets, sql.Case, sql.If,
++              sql.For, sql.Begin)
++
++
++def _get_delimiters(tlist):
++    """Returns the opening and closing token of a delimited group."""
++    if not isinstance(tlist, _DELIMITED) or len(tlist.tokens) < 2:
++        return None, None
++    first, last = tlist.tokens[0], tlist.tokens[-1]
++    open_tok = first if imt(first, m=tlist.M_OPEN) else None
++    close_tok = last if imt(last, m=tlist.M_CLOSE) else None
++    return open_tok, close_tok
++
++
+ def _group(tlist, cls, match,
+            valid_prev=lambda t: True,
+            valid_next=lambda t: True,
+@@ -494,6 +521,10 @@ def _group(tlist, cls, match,
+     tidx_offset = 0
+     pidx, prev_ = None, None
+     token_list = list(tlist)
++    # The delimiters of a group (e.g. the brackets of a parenthesis or
++    # CASE and END) belong to that group and must not be grouped with
++    # any of the tokens inside it.
++    open_tok, close_tok = _get_delimiters(tlist)
+ 
+     for idx, token in enumerate(token_list):
+         tidx = idx - tidx_offset
+@@ -503,12 +534,18 @@ def _group(tlist, cls, match,
+         if token.is_whitespace:
+             continue
+ 
++        if token is open_tok or token is close_tok:
++            pidx, prev_ = None, None
++            continue
++
+         if recurse and token.is_group and not isinstance(token, cls):
+             _group(token, cls, match, valid_prev, valid_next,
+                    post, extend, True, depth + 1)
+ 
+         if match(token):
+             nidx, next_ = tlist.token_next(tidx)
++            if next_ is not None and next_ is close_tok:
++                nidx, next_ = None, None
+             if prev_ and valid_prev(prev_) and valid_next(next_):
+                 from_idx, to_idx = post(tlist, pidx, tidx, nidx)
+                 grp = tlist.group_tokens(cls, from_idx, to_idx, extend=extend)
+diff --git a/sqlparse/engine/statement_splitter.py b/sqlparse/engine/statement_splitter.py
+index bc57d17..7d2a9a1 100644
+--- a/sqlparse/engine/statement_splitter.py
++++ b/sqlparse/engine/statement_splitter.py
+@@ -102,7 +102,8 @@ class StatementSplitter:
+             return 0
+ 
+         # Everything after here is ttype = T.Keyword
+-        unified = value.upper()
++        # (multi-word keywords like "END  IF" are normalized to "END IF")
++        unified = ' '.join(value.upper().split())
+ 
+         # DDL Create though can contain more words such as "or replace"
+         if ttype is T.Keyword.DDL and unified.startswith('CREATE'):
+@@ -182,7 +183,7 @@ class StatementSplitter:
+                 # Split on semicolon if not inside a BEGIN...END block
+                 if self.level <= 0 and 'BEGIN' not in self._block_stack:
+                     self.consume_ws = True
+-            elif ttype is T.Keyword and value.split()[0] == 'GO':
++            elif ttype is T.Keyword and value.split()[0].upper() == 'GO':
+                 self.consume_ws = True
+             elif (ttype not in (T.Whitespace, T.Newline, T.Comment.Single,
+                                 T.Comment.Multiline)
+diff --git a/sqlparse/filters/aligned_indent.py b/sqlparse/filters/aligned_indent.py
+index 6ac99d6..5c2502f 100644
+--- a/sqlparse/filters/aligned_indent.py
++++ b/sqlparse/filters/aligned_indent.py
+@@ -62,7 +62,12 @@ class AlignedIndentFilter:
+         # columns being selected
+         identifiers = list(tlist.get_identifiers())
+         identifiers.pop(0)
+-        [tlist.insert_before(token, self.nl()) for token in identifiers]
++        idx = 0
++        for token in identifiers:
++            # identifiers are in order, search from the last position
++            idx = tlist.token_index(token, start=idx)
++            tlist.insert_before(idx, self.nl())
++            idx += 1
+         self._process_default(tlist)
+ 
+     def _process_case(self, tlist):
+@@ -70,7 +75,12 @@ class AlignedIndentFilter:
+         cases = tlist.get_cases(skip_ws=True)
+         # align the end as well
+         end_token = tlist.token_next_by(m=(T.Keyword, 'END'))[1]
+-        cases.append((None, [end_token]))
++        if end_token is not None:
++            cases.append((None, [end_token]))
++        # malformed cases (e.g. "WHEN" without anything) can't be aligned
++        cases = [(cond, value) for cond, value in cases if cond or value]
++        if not cases:
++            return
+ 
+         condition_width = [len(' '.join(map(str, cond))) if cond else 0
+                            for cond, _ in cases]
+@@ -109,15 +119,16 @@ class AlignedIndentFilter:
+                 token_indent = token.value.split()[0]
+             else:
+                 token_indent = str(token)
+-            tlist.insert_before(token, self.nl(token_indent))
++            tlist.insert_before(tidx, self.nl(token_indent))
+             tidx += 1
+             tidx, token = self._next_token(tlist, tidx)
+ 
+     def _process_default(self, tlist):
+         self._split_kwds(tlist)
+         # process any sub-sub statements
+-        for sgroup in tlist.get_sublists():
+-            idx = tlist.token_index(sgroup)
++        idx = 0
++        for sgroup in list(tlist.get_sublists()):
++            idx = tlist.token_index(sgroup, start=idx)
+             pidx, prev_ = tlist.token_prev(idx)
+             # HACK: make "group/order by" work. Longer than max_len.
+             offset_ = 3 if (
+diff --git a/sqlparse/filters/others.py b/sqlparse/filters/others.py
+index 95bc436..22c7f4d 100644
+--- a/sqlparse/filters/others.py
++++ b/sqlparse/filters/others.py
+@@ -64,9 +64,10 @@ class StripCommentsFilter:
+                 # Insert a whitespace to ensure the following SQL produces
+                 # a valid SQL (see #425).
+                 if prev_ is not None and not prev_.match(T.Punctuation, '('):
+-                    tlist.tokens.insert(tidx, _get_insert_token(token))
+-                tlist.tokens.remove(token)
+-                tidx -= 1
++                    tlist.tokens[tidx] = _get_insert_token(token)
++                else:
++                    del tlist.tokens[tidx]
++                    tidx -= 1
+             else:
+                 tlist.tokens[tidx] = _get_insert_token(token)
+ 
+@@ -112,14 +113,15 @@ class StripWhitespaceFilter:
+         return self._stripws_default(tlist)
+ 
+     def _stripws_parenthesis(self, tlist):
+-        while tlist.tokens[1].is_whitespace:
++        while len(tlist.tokens) > 2 and tlist.tokens[1].is_whitespace:
+             tlist.tokens.pop(1)
+-        while tlist.tokens[-2].is_whitespace:
++        while len(tlist.tokens) > 2 and tlist.tokens[-2].is_whitespace:
+             tlist.tokens.pop(-2)
+-        if tlist.tokens[-2].is_group:
++        if len(tlist.tokens) > 2 and tlist.tokens[-2].is_group:
+             # save to remove the last whitespace
+-            while tlist.tokens[-2].tokens[-1].is_whitespace:
+-                tlist.tokens[-2].tokens.pop(-1)
++            inner = tlist.tokens[-2].tokens
++            while inner and inner[-1].is_whitespace:
++                inner.pop(-1)
+         self._stripws_default(tlist)
+ 
+     def process(self, stmt, depth=0):
+diff --git a/sqlparse/filters/output.py b/sqlparse/filters/output.py
+index 235db54..6861edc 100644
+--- a/sqlparse/filters/output.py
++++ b/sqlparse/filters/output.py
+@@ -5,20 +5,124 @@
+ # This module is part of python-sqlparse and is released under
+ # the BSD License: https://opensource.org/licenses/BSD-3-Clause
+ 
++import re
++
+ from sqlparse import sql
+ from sqlparse import tokens as T
+ 
++_LINE_BREAK = re.compile(r'(\r\n|\r|\n)')
++
++
++def _escape_python(text):
++    """Escapes text for a single quoted Python string literal."""
++    out = []
++    for ch in text:
++        if ch == '\\':
++            out.append('\\\\')
++        elif ch == "'":
++            out.append("\\'")
++        elif ch == '\n':
++            out.append('\\n')
++        elif ch == '\r':
++            out.append('\\r')
++        elif ch == '\t' or ch.isprintable():
++            out.append(ch)
++        else:
++            code = ord(ch)
++            if code < 0x100:
++                out.append(f'\\x{code:02x}')
++            elif code < 0x10000:
++                out.append(f'\\u{code:04x}')
++            else:
++                out.append(f'\\U{code:08x}')
++    return ''.join(out)
++
++
++_PHP_ESCAPES = {
++    '\\': '\\\\',
++    '"': '\\"',
++    '$': '\\$',
++    '\n': '\\n',
++    '\r': '\\r',
++    '\v': '\\v',
++    '\f': '\\f',
++    '\x1b': '\\e',
++}
++
++
++def _escape_php(text):
++    """Escapes text for a double quoted PHP string literal."""
++    out = []
++    for ch in text:
++        esc = _PHP_ESCAPES.get(ch)
++        if esc is not None:
++            out.append(esc)
++        elif ch == '\t' or ch.isprintable():
++            out.append(ch)
++        else:
++            code = ord(ch)
++            if code < 0x80:
++                out.append(f'\\x{code:02x}')
++            else:
++                out.append(f'\\u{{{code:x}}}')
++    return ''.join(out)
++
+ 
+ class OutputFilter:
+     varname_prefix = ''
+ 
+-    def __init__(self, varname='sql'):
++    def __init__(self, varname='sql', keep_newlines=True):
++        """
++        :param varname: name of the variable the SQL is assigned to.
++        :param keep_newlines: If ``True`` (the default) line breaks of the
++            SQL are kept in the string value. Otherwise (used when the SQL
++            was reindented and line breaks are only layout) a line break
++            becomes a single space in the string value.
++        """
+         self.varname = self.varname_prefix + varname
++        self.keep_newlines = keep_newlines
+         self.count = 0
+ 
+-    def _process(self, stream, varname, has_nl):
++    def _process(self, lines, varname):
+         raise NotImplementedError
+ 
++    def _split_lines(self, stmt):
++        """Splits the statement at line breaks between tokens.
++
++        Returns a list of lines (strings). The concatenation of the lines is
++        the string value of the generated code. Line breaks inside of tokens
++        (e.g. in string literals or comments) never split a line.
++        """
++        lines = ['']
++        for token in stmt.flatten():
++            value = token.value
++            if not (token.is_whitespace
++                    and ('\n' in value or '\r' in value)):
++                lines[-1] += value
++                continue
++
++            parts = _LINE_BREAK.split(value)
++            for idx, part in enumerate(parts):
++                if idx % 2 == 0:
++                    # text between line breaks
++                    if self.keep_newlines or idx == len(parts) - 1:
++                        lines[-1] += part
++                elif self.keep_newlines:
++                    lines[-1] += part
++                    lines.append('')
++                else:
++                    lines[-1] += ' '
++                    lines.append('')
++
++        if not self.keep_newlines:
++            # line breaks are layout only, e.g. the empty lines inserted
++            # between reindented statements
++            while len(lines) > 1 and not lines[0].strip():
++                lines.pop(0)
++        if len(lines) > 1 and lines[-1] == '':
++            lines.pop()
++        return lines
++
+     def process(self, stmt):
+         self.count += 1
+         if self.count > 1:
+@@ -26,13 +130,16 @@ class OutputFilter:
+         else:
+             varname = self.varname
+ 
+-        has_nl = len(str(stmt).strip().splitlines()) > 1
+-        stmt.tokens = self._process(stmt.tokens, varname, has_nl)
++        lines = self._split_lines(stmt)
++        stmt.tokens = list(self._process(lines, varname))
++        for token in stmt.tokens:
++            token.parent = stmt
+         return stmt
+ 
+ 
+ class OutputPythonFilter(OutputFilter):
+-    def _process(self, stream, varname, has_nl):
++    def _process(self, lines, varname):
++        has_nl = len(lines) > 1
+         # SQL query assignation to varname
+         if self.count > 1:
+             yield sql.Token(T.Whitespace, '\n')
+@@ -42,35 +149,14 @@ class OutputPythonFilter(OutputFilter):
+         yield sql.Token(T.Whitespace, ' ')
+         if has_nl:
+             yield sql.Token(T.Operator, '(')
+-        yield sql.Token(T.Text, "'")
+-
+-        # Print the tokens on the quote
+-        for token in stream:
+-            # Token is a new line separator
+-            if token.is_whitespace and '\n' in token.value:
+-                # Close quote and add a new line
+-                yield sql.Token(T.Text, " '")
+-                yield sql.Token(T.Whitespace, '\n')
+ 
++        for idx, line in enumerate(lines):
++            if idx > 0:
++                yield sql.Token(T.Whitespace, '\n')
+                 # Quote header on secondary lines
+                 yield sql.Token(T.Whitespace, ' ' * (len(varname) + 4))
+-                yield sql.Token(T.Text, "'")
+-
+-                # Indentation
+-                after_lb = token.value.split('\n', 1)[1]
+-                if after_lb:
+-                    yield sql.Token(T.Whitespace, after_lb)
+-                continue
+-
+-            # Token has escape chars
+-            elif "'" in token.value:
+-                token.value = token.value.replace("'", "\\'")
+-
+-            # Put the token
+-            yield sql.Token(T.Text, token.value)
++            yield sql.Token(T.Text, "'" + _escape_python(line) + "'")
+ 
+-        # Close quote
+-        yield sql.Token(T.Text, "'")
+         if has_nl:
+             yield sql.Token(T.Operator, ')')
+ 
+@@ -78,7 +164,8 @@ class OutputPythonFilter(OutputFilter):
+ class OutputPHPFilter(OutputFilter):
+     varname_prefix = '$'
+ 
+-    def _process(self, stream, varname, has_nl):
++    def _process(self, lines, varname):
++        has_nl = len(lines) > 1
+         # SQL query assignation to varname (quote header)
+         if self.count > 1:
+             yield sql.Token(T.Whitespace, '\n')
+@@ -88,36 +175,14 @@ class OutputPHPFilter(OutputFilter):
+             yield sql.Token(T.Whitespace, ' ')
+         yield sql.Token(T.Operator, '=')
+         yield sql.Token(T.Whitespace, ' ')
+-        yield sql.Token(T.Text, '"')
+-
+-        # Print the tokens on the quote
+-        for token in stream:
+-            # Token is a new line separator
+-            if token.is_whitespace and '\n' in token.value:
+-                # Close quote and add a new line
+-                yield sql.Token(T.Text, ' ";')
+-                yield sql.Token(T.Whitespace, '\n')
+ 
++        for idx, line in enumerate(lines):
++            if idx > 0:
++                yield sql.Token(T.Whitespace, '\n')
+                 # Quote header on secondary lines
+                 yield sql.Token(T.Name, varname)
+                 yield sql.Token(T.Whitespace, ' ')
+                 yield sql.Token(T.Operator, '.=')
+                 yield sql.Token(T.Whitespace, ' ')
+-                yield sql.Token(T.Text, '"')
+-
+-                # Indentation
+-                after_lb = token.value.split('\n', 1)[1]
+-                if after_lb:
+-                    yield sql.Token(T.Whitespace, after_lb)
+-                continue
+-
+-            # Token has escape chars
+-            elif '"' in token.value:
+-                token.value = token.value.replace('"', '\\"')
+-
+-            # Put the token
+-            yield sql.Token(T.Text, token.value)
+-
+-        # Close quote
+-        yield sql.Token(T.Text, '"')
+-        yield sql.Token(T.Punctuation, ';')
++            yield sql.Token(T.Text, '"' + _escape_php(line) + '"')
++            yield sql.Token(T.Punctuation, ';')
+diff --git a/sqlparse/filters/reindent.py b/sqlparse/filters/reindent.py
+index ea41ac6..0675f88 100644
+--- a/sqlparse/filters/reindent.py
++++ b/sqlparse/filters/reindent.py
+@@ -5,10 +5,16 @@
+ # This module is part of python-sqlparse and is released under
+ # the BSD License: https://opensource.org/licenses/BSD-3-Clause
+ 
++import re
++
+ from sqlparse import sql
+ from sqlparse import tokens as T
+ from sqlparse.utils import indent, offset
+ 
++# characters str.splitlines() splits on
++_HAS_LINEBREAK = re.compile(
++    '[\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029]').search
++
+ 
+ class ReindentFilter:
+     def __init__(self, width=2, char=' ', wrap_after=0, n='\n',
+@@ -37,12 +43,57 @@ class ReindentFilter:
+                 break
+             yield t
+ 
++    @staticmethod
++    def _reversed_leaves(token):
++        if token.is_group:
++            for child in reversed(token.tokens):
++                yield from ReindentFilter._reversed_leaves(child)
++        else:
++            yield token
++
++    def _text_before_token(self, token):
++        """Returns the text of the current statement before *token*, or at
++        least the end of it that is needed to find the current line.
++
++        Walks backwards from the token, so it doesn't need to serialize the
++        whole statement for every token (which is quadratic for long
++        statements). Returns ``None`` if the token isn't (properly) part of
++        the current statement.
++        """
++        if token.is_group:
++            token = next(token.flatten(), None)
++            if token is None:
++                return None
++        parts = []
++        node = token
++        while node is not self._curr_stmt:
++            parent = node.parent
++            if parent is None:
++                return None
++            siblings = parent.tokens
++            try:
++                idx = siblings.index(node)
++            except ValueError:
++                return None
++            for sibling in reversed(siblings[:idx]):
++                for leaf in self._reversed_leaves(sibling):
++                    value = leaf.value
++                    parts.append(value)
++                    if _HAS_LINEBREAK(value):
++                        text = ''.join(reversed(parts))
++                        if len(text.splitlines(True)) >= 2:
++                            return text
++            node = parent
++        return ''.join(reversed(parts))
++
+     @property
+     def leading_ws(self):
+         return self.offset + self.indent * self.width
+ 
+     def _get_offset(self, token):
+-        raw = ''.join(map(str, self._flatten_up_to_token(token)))
++        raw = self._text_before_token(token)
++        if raw is None:
++            raw = ''.join(map(str, self._flatten_up_to_token(token)))
+         line = (raw or '\n').splitlines()[-1]
+         # Now take current offset into account and return relative offset.
+         return len(line) - len(self.char * self.leading_ws)
+@@ -129,6 +180,9 @@ class ReindentFilter:
+ 
+     def _process_identifierlist(self, tlist):
+         identifiers = list(tlist.get_identifiers())
++        if not identifiers:
++            self._process_default(tlist)
++            return
+         if self.indent_columns:
+             first = next(identifiers[0].flatten())
+             num_offset = 1 if self.char == '\t' else self.width
+@@ -136,6 +190,15 @@ class ReindentFilter:
+             first = next(identifiers.pop(0).flatten())
+             num_offset = 1 if self.char == '\t' else self._get_offset(first)
+ 
++        # Tokens are visited in order, so their indexes are looked up
++        # starting at the last known index (keeps this linear).
++        last_idx = 0
++
++        def index_of(token):
++            nonlocal last_idx
++            last_idx = tlist.token_index(token, start=last_idx)
++            return last_idx
++
+         if not tlist.within(sql.Function) and not tlist.within(sql.Values):
+             with offset(self, num_offset):
+                 position = 0
+@@ -144,30 +207,35 @@ class ReindentFilter:
+                     position += len(token.value) + 1
+                     if position > (self.wrap_after - self.offset):
+                         adjust = 0
++                        tidx = index_of(token)
+                         if self.comma_first:
+                             adjust = -2
+-                            _, comma = tlist.token_prev(
+-                                tlist.token_index(token))
++                            cidx, comma = tlist.token_prev(tidx)
+                             if comma is None:
+                                 continue
+-                            token = comma
+-                        tlist.insert_before(token, self.nl(offset=adjust))
++                            token, tidx = comma, cidx
++                        tlist.insert_before(tidx, self.nl(offset=adjust))
++                        tidx += 1
+                         if self.comma_first:
+-                            _, ws = tlist.token_next(
+-                                tlist.token_index(token), skip_ws=False)
++                            _, ws = tlist.token_next(tidx, skip_ws=False)
+                             if (ws is not None
+                                     and ws.ttype is not T.Text.Whitespace):
+                                 tlist.insert_after(
+-                                    token, sql.Token(T.Whitespace, ' '))
++                                    tidx, sql.Token(T.Whitespace, ' '))
+                         position = 0
+         else:
+             # ensure whitespace
+-            for token in tlist:
+-                _, next_ws = tlist.token_next(
+-                    tlist.token_index(token), skip_ws=False)
+-                if token.value == ',' and not next_ws.is_whitespace:
+-                    tlist.insert_after(
+-                        token, sql.Token(T.Whitespace, ' '))
++            idx = 0
++            while idx < len(tlist.tokens):
++                token = tlist.tokens[idx]
++                if token.value == ',':
++                    next_ = tlist.tokens[idx + 1] \
++                        if idx + 1 < len(tlist.tokens) else None
++                    if next_ is not None and not next_.is_whitespace:
++                        ws = sql.Token(T.Whitespace, ' ')
++                        ws.parent = tlist
++                        tlist.tokens.insert(idx + 1, ws)
++                idx += 1
+ 
+             end_at = self.offset + sum(len(i.value) + 1 for i in identifiers)
+             adjusted_offset = 0
+@@ -177,8 +245,8 @@ class ReindentFilter:
+                 adjusted_offset = -len(self._last_func.value) - 1
+ 
+             with offset(self, adjusted_offset), indent(self):
+-                if adjusted_offset < 0:
+-                    tlist.insert_before(identifiers[0], self.nl())
++                if adjusted_offset < 0 and identifiers:
++                    tlist.insert_before(index_of(identifiers[0]), self.nl())
+                 position = 0
+                 for token in identifiers:
+                     # Add 1 for the "," separator
+@@ -186,14 +254,22 @@ class ReindentFilter:
+                     if (self.wrap_after > 0
+                             and position > (self.wrap_after - self.offset)):
+                         adjust = 0
+-                        tlist.insert_before(token, self.nl(offset=adjust))
++                        tlist.insert_before(index_of(token),
++                                            self.nl(offset=adjust))
+                         position = 0
+         self._process_default(tlist)
+ 
+     def _process_case(self, tlist):
+         iterable = iter(tlist.get_cases())
+-        cond, _ = next(iterable)
+-        first = next(cond[0].flatten())
++        try:
++            cond, value = next(iterable)
++        except StopIteration:
++            # malformed, e.g. a CASE without any WHEN/ELSE
++            self._process_default(tlist)
++            return
++        first_tokens = (cond or []) + value
++        first = next(first_tokens[0].flatten()) if first_tokens \
++            else tlist[0]
+ 
+         with offset(self, self._get_offset(tlist[0])):
+             with offset(self, self._get_offset(first)):
+@@ -202,8 +278,10 @@ class ReindentFilter:
+                     str_value = ''.join(str(x) for x in value)
+                     end_pos = self.offset + 1 + len(str_cond) + len(str_value)
+                     if (not self.compact and end_pos > self.wrap_after):
+-                        token = value[0] if cond is None else cond[0]
+-                        tlist.insert_before(token, self.nl())
++                        candidates = (cond or []) + value
++                        if not candidates:
++                            continue
++                        tlist.insert_before(candidates[0], self.nl())
+ 
+                 # Line breaks on group level are done. let's add an offset of
+                 # len "when ", "then ", "else "
+@@ -224,9 +302,9 @@ class ReindentFilter:
+                 if self.comma_first:
+                     adjust = -2
+                     offset = self._get_offset(first_token) + adjust
+-                    tlist.insert_before(ptoken, self.nl(offset))
++                    tlist.insert_before(ptidx, self.nl(offset))
+                 else:
+-                    tlist.insert_after(ptoken,
++                    tlist.insert_after(ptidx,
+                                        self.nl(self._get_offset(token)))
+             tidx, token = tlist.token_next_by(i=sql.Parenthesis, idx=tidx)
+ 
+diff --git a/sqlparse/filters/right_margin.py b/sqlparse/filters/right_margin.py
+index 5233195..3d0b6ea 100644
+--- a/sqlparse/filters/right_margin.py
++++ b/sqlparse/filters/right_margin.py
+@@ -11,8 +11,9 @@ from sqlparse import sql
+ from sqlparse import tokens as T
+ 
+ 
+-# FIXME: Doesn't work
+ class RightMarginFilter:
++    """Breaks lines that are longer than *width* (where possible)."""
++
+     keep_together = (
+         # sql.TypeCast, sql.Identifier, sql.Alias,
+     )
+@@ -29,21 +30,27 @@ class RightMarginFilter:
+                 else:
+                     self.line = token.value.splitlines()[-1]
+             elif token.is_group and type(token) not in self.keep_together:
+-                token.tokens = self._process(token, token.tokens)
++                token.tokens = list(self._process(token, token.tokens))
+             else:
+                 val = str(token)
+-                if len(self.line) + len(val) > self.width:
++                if (self.line and not token.is_whitespace
++                        and len(self.line) + len(val) > self.width):
+                     match = re.search(r'^ +', self.line)
+                     if match is not None:
+                         indent = match.group()
+                     else:
+                         indent = ''
+-                    yield sql.Token(T.Whitespace, f'\n{indent}')
++                    nl = sql.Token(T.Whitespace, f'\n{indent}')
++                    nl.parent = group
++                    yield nl
+                     self.line = indent
+-                self.line += val
++                if '\n' in val:
++                    self.line = val.splitlines()[-1] \
++                        if not val.endswith('\n') else ''
++                else:
++                    self.line += val
+             yield token
+ 
+     def process(self, group):
+-        # return
+-        # group.tokens = self._process(group, group.tokens)
+-        raise NotImplementedError
++        group.tokens = list(self._process(group, group.tokens))
++        return group
+diff --git a/sqlparse/formatter.py b/sqlparse/formatter.py
+index 1fba246..6f9c6f1 100644
+--- a/sqlparse/formatter.py
++++ b/sqlparse/formatter.py
+@@ -192,10 +192,14 @@ def build_filter_stack(stack, options):
+     # Serializer
+     if options.get('output_format'):
+         frmt = options['output_format']
++        # Line breaks inserted by reindenting are layout only, otherwise
++        # the generated code keeps the line breaks of the SQL.
++        keep_newlines = not (options.get('reindent')
++                             or options.get('reindent_aligned'))
+         if frmt.lower() == 'php':
+-            fltr = filters.OutputPHPFilter()
++            fltr = filters.OutputPHPFilter(keep_newlines=keep_newlines)
+         elif frmt.lower() == 'python':
+-            fltr = filters.OutputPythonFilter()
++            fltr = filters.OutputPythonFilter(keep_newlines=keep_newlines)
+         else:
+             fltr = None
+         if fltr is not None:
+diff --git a/sqlparse/keywords.py b/sqlparse/keywords.py
+index 4bafcda..bb81ad7 100644
+--- a/sqlparse/keywords.py
++++ b/sqlparse/keywords.py
+@@ -12,13 +12,34 @@ from sqlparse import tokens
+ # shall be processed further through a lookup in the KEYWORDS dictionaries
+ PROCESS_AS_KEYWORD = object()
+ 
++# Some regular expressions below are not run as plain regular expressions by
++# the lexer, but by dedicated matchers that produce the same tokens without
++# running into quadratic behaviour on unterminated constructs (see
++# sqlparse.lexer). They are identified by these strings.
++REGEX_MULTILINE_HINT = r'/\*\+[\s\S]*?\*/'
++REGEX_MULTILINE_COMMENT = r'/\*[\s\S]*?\*/'
++REGEX_DOLLAR_QUOTE = r'((?<![\w\"\$])\$(?:[_A-ZÀ-Ü]\w*)?\$)[\s\S]*?\1'
++REGEX_SCIENTIFIC_NUMBER = r'-?\d+(\.\d+)?E-?\d+'
++# Backslash escapes are honoured if that gives a terminated string,
++# otherwise backslashes are taken literally.
++REGEX_SINGLE_QUOTED = r"'(?:''|\\[\s\S]|[^'\\])*'|'(?:''|[^'])*'"
++REGEX_DOUBLE_QUOTED = r'"(?:""|\\[\s\S]|[^"\\])*"|"(?:""|[^"])*"'
++
++# Keywords that are never function names, even if directly followed by
++# an opening parenthesis (e.g. "WHERE a = 1 AND(b = 2 OR c = 3)").
++_NOT_FUNCTIONS = (
++    'AND', 'OR', 'NOT', 'ON', 'WHERE', 'WHEN', 'THEN', 'ELSE', 'SELECT',
++    'HAVING', 'EXISTS', 'BETWEEN', 'UNION', 'INTERSECT', 'EXCEPT', 'JOIN',
++    'OVER', 'RETURNING', 'RETURN', 'LIKE', 'ILIKE', 'RLIKE', 'REGEXP', 'IS',
++)
++
+ 
+ SQL_REGEX = [
+     (r'(--|# )\+.*?(\r\n|\r|\n|$)', tokens.Comment.Single.Hint),
+-    (r'/\*\+[\s\S]*?\*/', tokens.Comment.Multiline.Hint),
++    (REGEX_MULTILINE_HINT, tokens.Comment.Multiline.Hint),
+ 
+     (r'(--|# ).*?(\r\n|\r|\n|$)', tokens.Comment.Single),
+-    (r'/\*[\s\S]*?\*/', tokens.Comment.Multiline),
++    (REGEX_MULTILINE_COMMENT, tokens.Comment.Multiline),
+ 
+     (r'(\r\n|\r|\n)', tokens.Newline),
+     (r'\s+?', tokens.Whitespace),
+@@ -30,7 +51,7 @@ SQL_REGEX = [
+ 
+     (r"`(``|[^`])*`", tokens.Name),
+     (r"´(´´|[^´])*´", tokens.Name),
+-    (r'((?<![\w\"\$])\$(?:[_A-ZÀ-Ü]\w*)?\$)[\s\S]*?\1', tokens.Literal),
++    (REGEX_DOLLAR_QUOTE, tokens.Literal),
+ 
+     (r'\?', tokens.Name.Placeholder),
+     (r'%(\(\w+\))?s', tokens.Name.Placeholder),
+@@ -49,19 +70,21 @@ SQL_REGEX = [
+     # see issue #39
+     # Spaces around period `schema . name` are valid identifier
+     # TODO: Spaces before period not implemented
+-    (r'[A-ZÀ-Ü]\w*(?=\s*\.)', tokens.Name),  # 'Name'.
++    (r'[A-ZÀ-Ü]\w*(?=\s*\.(?!\d))', tokens.Name),  # 'Name'.
+     # FIXME(atronah): never match,
+     # because `re.match` doesn't work with look-behind regexp feature
+     (r'(?<=\.)[A-ZÀ-Ü]\w*', tokens.Name),  # .'Name'
+-    (r'[A-ZÀ-Ü]\w*(?=\()', tokens.Name),  # side effect: change kw to func
++    # side effect: change kw to func
++    (r'(?!(?:' + '|'.join(_NOT_FUNCTIONS) + r')\()[A-ZÀ-Ü]\w*(?=\()',
++     tokens.Name),
+     (r'-?0x[\dA-F]+', tokens.Number.Hexadecimal),
+-    (r'-?\d+(\.\d+)?E-?\d+', tokens.Number.Float),
+-    (r'(?![_A-ZÀ-Ü])-?(\d+(\.\d*)|\.\d+)(?![_A-ZÀ-Ü])',
++    (REGEX_SCIENTIFIC_NUMBER, tokens.Number.Float),
++    (r'(?![_A-ZÀ-Ü])-?(\d+(\.\d*)|\.\d+)(?![_A-ZÀ-Ü\d])',
+      tokens.Number.Float),
+-    (r'(?![_A-ZÀ-Ü])-?\d+(?![_A-ZÀ-Ü])', tokens.Number.Integer),
+-    (r"'(''|\\'|[^'])*'", tokens.String.Single),
++    (r'(?![_A-ZÀ-Ü])-?\d+(?![_A-ZÀ-Ü\d])', tokens.Number.Integer),
++    (REGEX_SINGLE_QUOTED, tokens.String.Single),
+     # not a real string literal in ANSI SQL:
+-    (r'"(""|\\"|[^"])*"', tokens.String.Symbol),
++    (REGEX_DOUBLE_QUOTED, tokens.String.Symbol),
+     (r'(""|".*?[^\\]")', tokens.String.Symbol),
+     # sqlite names can be escaped with [square brackets]. left bracket
+     # cannot be preceded by word character or a right bracket --
+@@ -96,7 +119,8 @@ SQL_REGEX = [
+     # JSON operators
+     (r'(\->>?|#>>?|@>|<@|\?\|?|\?&|\-|#\-)', tokens.Operator),
+     (r'[<>=~!]+', tokens.Operator.Comparison),
+-    (r'[+/@#%^&|^-]+', tokens.Operator),
++    # operators, but never the start of a comment
++    (r'(?:(?!--|/\*|# )[+/@#%^&|^-])+', tokens.Operator),
+ ]
+ 
+ KEYWORDS = {
+diff --git a/sqlparse/lexer.py b/sqlparse/lexer.py
+index 966cdb2..60e581c 100644
+--- a/sqlparse/lexer.py
++++ b/sqlparse/lexer.py
+@@ -7,6 +7,7 @@
+ 
+ """SQL Lexer"""
+ import re
++from bisect import bisect_left
+ 
+ # This code is based on the SqlLexer in pygments.
+ # http://pygments.org/
+@@ -16,7 +17,204 @@ from io import TextIOBase
+ from threading import Lock
+ 
+ from sqlparse import keywords, tokens
+-from sqlparse.utils import consume
++
++
++_FLAGS = re.IGNORECASE | re.UNICODE
++
++
++class _Match:
++    """Minimal match object returned by the matchers below."""
++
++    __slots__ = ('_text', '_start', '_end', 'ttype')
++
++    def __init__(self, text, start, end, ttype=None):
++        self._text = text
++        self._start = start
++        self._end = end
++        self.ttype = ttype
++
++    def group(self, *args):
++        return self._text[self._start:self._end]
++
++    def start(self, *args):
++        return self._start
++
++    def end(self, *args):
++        return self._end
++
++    def span(self, *args):
++        return self._start, self._end
++
++
++class _SmartMatcher:
++    """Base class for matchers that need more than a single regex.
++
++    They are called with the text, the position and a per-call state
++    dictionary that is used to cache searches, so that lexing a text stays
++    linear even when there are lots of unterminated constructs.
++    When called without a state (e.g. by third party code) they still
++    work, just without the caching.
++    """
++
++    def __init__(self, regex):
++        self.pattern = regex
++        self._rx = re.compile(regex, _FLAGS)
++
++    def __call__(self, text, pos=0, state=None):  # pragma: no cover
++        raise NotImplementedError
++
++
++def _find(text, needle, start, state):
++    """text.find(needle, start) with a cache for monotonic searches."""
++    if state is None:
++        return text.find(needle, start)
++    cache = state.setdefault('find', {})
++    entry = cache.get(needle)
++    if entry is not None:
++        from_, found = entry
++        if from_ <= start and (found < 0 or found >= start):
++            return found
++    found = text.find(needle, start)
++    cache[needle] = (start, found)
++    return found
++
++
++class _BlockCommentMatcher(_SmartMatcher):
++    """Matches /* ... */ (and /*+ ... */) comments."""
++
++    def __init__(self, regex, opener):
++        super().__init__(regex)
++        self.opener = opener
++
++    def __call__(self, text, pos=0, state=None):
++        if not text.startswith(self.opener, pos):
++            return None
++        close = _find(text, '*/', pos + len(self.opener), state)
++        if close < 0:
++            return None
++        return _Match(text, pos, close + 2)
++
++
++_DOLLAR_TAG = r'\$(?:[_A-ZÀ-Ü]\w*)?\$'
++_DOLLAR_OPEN = re.compile(r'(?<![\w\"\$])' + _DOLLAR_TAG, _FLAGS)
++_DOLLAR_ANY = re.compile(r'(?=(' + _DOLLAR_TAG + r'))', _FLAGS)
++
++
++class _DollarQuoteMatcher(_SmartMatcher):
++    """Matches dollar quoted strings ($$ ... $$ or $tag$ ... $tag$)."""
++
++    def __call__(self, text, pos=0, state=None):
++        if text[pos:pos + 1] != '$':
++            return None
++        m = _DOLLAR_OPEN.match(text, pos)
++        if m is None:
++            return None
++        tag = m.group()
++        start = m.end()
++        if state is None:
++            close = text.find(tag, start)
++        else:
++            index = state.get('dollar')
++            if index is None:
++                index = {}
++                for dm in _DOLLAR_ANY.finditer(text):
++                    index.setdefault(dm.group(1), []).append(dm.start())
++                state['dollar'] = index
++            positions = index.get(tag, ())
++            i = bisect_left(positions, start)
++            close = positions[i] if i < len(positions) else -1
++        if close < 0:
++            return None
++        return _Match(text, pos, close + len(tag))
++
++
++_NUMBER_PREFIX = re.compile(
++    r'-?(?:\d+(?:\.\d*)?|\.\d+)(?:E-?\d+)?(?=[_A-ZÀ-Ü])', _FLAGS)
++_WORD = re.compile(r'[_A-ZÀ-Ü]\w*', _FLAGS)
++
++
++class _NumberMatcher(_SmartMatcher):
++    """Matches numbers.
++
++    Besides the regular expression it was created with, it also matches a
++    number that is directly followed by a keyword (e.g. ``1from`` in
++    ``SELECT 1from t``), which databases read as a number followed by
++    the keyword.
++    """
++
++    def __call__(self, text, pos=0, state=None):
++        m = self._rx.match(text, pos)
++        if m is not None or state is None:
++            return m
++        lexer = state.get('lexer')
++        if lexer is None:
++            return None
++        m = _NUMBER_PREFIX.match(text, pos)
++        if m is None:
++            return None
++        word = _WORD.match(text, m.end())
++        if word is None:
++            return None
++        ttype, _ = lexer.is_keyword(word.group())
++        if not (ttype in tokens.Keyword or ttype in tokens.Operator):
++            return None
++        number = m.group()
++        if '.' in number or 'e' in number or 'E' in number:
++            ttype = tokens.Number.Float
++        else:
++            ttype = tokens.Number.Integer
++        return _Match(text, pos, m.end(), ttype)
++
++
++class _QuotedMatcher(_SmartMatcher):
++    """Matches quoted strings.
++
++    Backslash escapes are honoured if that gives a terminated string,
++    otherwise backslashes are taken literally. If the backslash aware
++    variant finds no end of the string at some position, it won't find one
++    at any later position either, so it's skipped from then on (keeps
++    lexing linear).
++    """
++
++    def __init__(self, regex):
++        super().__init__(regex)
++        escaped, literal = regex.split('|' + regex[0], 1)
++        self._escaped = re.compile(escaped, _FLAGS)
++        self._literal = re.compile(regex[0] + literal, _FLAGS)
++        self._key = ('quoted', regex)
++
++    def __call__(self, text, pos=0, state=None):
++        if text[pos:pos + 1] != self.pattern[0]:
++            return None
++        failed = state.get(self._key) if state is not None else None
++        if failed is None or pos < failed:
++            m = self._escaped.match(text, pos)
++            if m is not None:
++                return m
++            if state is not None:
++                state[self._key] = pos
++        literal_key = self._key + ('literal',)
++        failed = state.get(literal_key) if state is not None else None
++        if failed is not None and pos >= failed:
++            return None
++        m = self._literal.match(text, pos)
++        if m is None and state is not None:
++            state[literal_key] = pos
++        return m
++
++
++def _make_matcher(regex):
++    if regex in (keywords.REGEX_SINGLE_QUOTED, keywords.REGEX_DOUBLE_QUOTED):
++        return _QuotedMatcher(regex)
++    if regex == keywords.REGEX_MULTILINE_HINT:
++        return _BlockCommentMatcher(regex, '/*+')
++    if regex == keywords.REGEX_MULTILINE_COMMENT:
++        return _BlockCommentMatcher(regex, '/*')
++    if regex == keywords.REGEX_DOLLAR_QUOTE:
++        return _DollarQuoteMatcher(regex)
++    if regex == keywords.REGEX_SCIENTIFIC_NUMBER:
++        return _NumberMatcher(regex)
++    return re.compile(regex, _FLAGS).match
+ 
+ 
+ class Lexer:
+@@ -79,9 +277,8 @@ class Lexer:
+ 
+     def set_SQL_REGEX(self, SQL_REGEX):
+         """Set the list of regex that will parse the SQL."""
+-        FLAGS = re.IGNORECASE | re.UNICODE
+         self._SQL_REGEX = [
+-            (re.compile(rx, FLAGS).match, tt)
++            (_make_matcher(rx), tt)
+             for rx, tt in SQL_REGEX
+         ]
+ 
+@@ -132,22 +329,43 @@ class Lexer:
+         else:
+             raise TypeError(f"Expected text or file-like object, got {type(text)!r}")
+ 
+-        iterable = enumerate(text)
+-        for pos, char in iterable:
+-            for rexmatch, action in self._SQL_REGEX:
+-                m = rexmatch(text, pos)
++        state = {'lexer': self}
++        regexes = [
++            (rexmatch, action, isinstance(rexmatch, _SmartMatcher))
++            for rexmatch, action in self._SQL_REGEX
++        ]
++        process_as_keyword = keywords.PROCESS_AS_KEYWORD
++        token_type = tokens._TokenType
++
++        pos = 0
++        length = len(text)
++        while pos < length:
++            for rexmatch, action, smart in regexes:
++                if smart:
++                    m = rexmatch(text, pos, state)
++                else:
++                    m = rexmatch(text, pos)
+ 
+                 if not m:
+                     continue
+-                elif isinstance(action, tokens._TokenType):
++
++                end = m.end()
++                if end <= pos:
++                    # zero-length matches would never advance
++                    continue
++
++                ttype = getattr(m, 'ttype', None)
++                if ttype is not None:
++                    yield ttype, m.group()
++                elif isinstance(action, token_type):
+                     yield action, m.group()
+-                elif action is keywords.PROCESS_AS_KEYWORD:
++                elif action is process_as_keyword:
+                     yield self.is_keyword(m.group())
+-
+-                consume(iterable, m.end() - pos - 1)
++                pos = end
+                 break
+             else:
+-                yield tokens.Error, char
++                yield tokens.Error, text[pos]
++                pos += 1
+ 
+ 
+ def tokenize(sql, encoding=None):
+diff --git a/sqlparse/sql.py b/sqlparse/sql.py
+index 6b21859..3b0193b 100644
+--- a/sqlparse/sql.py
++++ b/sqlparse/sql.py
+@@ -13,13 +13,22 @@ from sqlparse import tokens as T
+ from sqlparse.utils import imt, remove_quotes
+ 
+ 
++def _normalize_keyword(value, ttype):
++    """Upper case a keyword and collapse whitespace in multi-word keywords
++    (e.g. "group\n  by" -> "GROUP BY")."""
++    value = value.upper()
++    if ttype is not T.Keyword.TZCast and len(value.split()) > 1:
++        value = ' '.join(value.split())
++    return value
++
++
+ class NameAliasMixin:
+     """Implements get_real_name and get_alias."""
+ 
+     def get_real_name(self):
+         """Returns the real name (object name) of this identifier."""
+-        # a.b
+-        dot_idx, _ = self.token_next_by(m=(T.Punctuation, '.'))
++        # a.b, a.b.c, ...: the real name follows the last dot
++        dot_idx = self._get_last_dot_index()
+         return self._get_first_name(dot_idx, real_name=True)
+ 
+     def get_alias(self):
+@@ -33,6 +42,20 @@ class NameAliasMixin:
+         # "name alias" or "complicated column expression alias"
+         _, ws = self.token_next_by(t=T.Whitespace)
+         if len(self.tokens) > 2 and ws is not None:
++            # The alias is the last token, e.g. not in "a.b DESC", and it
++            # isn't part of a dotted name like "schema . name".
++            for idx in range(len(self.tokens) - 1, -1, -1):
++                token = self.tokens[idx]
++                if token.is_whitespace or token.ttype in T.Comment \
++                        or isinstance(token, Comment):
++                    continue
++                if not (token.ttype in (T.Name, T.Wildcard, T.String.Symbol)
++                        or isinstance(token, (Identifier, Function))):
++                    return None
++                _, prev_ = self.token_prev(idx)
++                if prev_ is not None and prev_.match(T.Punctuation, '.'):
++                    return None
++                break
+             return self._get_first_name(reverse=True)
+ 
+ 
+@@ -64,7 +87,8 @@ class Token:
+         self.is_keyword = ttype in T.Keyword
+         self.is_whitespace = self.ttype in T.Whitespace
+         self.is_newline = self.ttype in T.Newline
+-        self.normalized = value.upper() if self.is_keyword else value
++        self.normalized = _normalize_keyword(value, ttype) \
++            if self.is_keyword else value
+ 
+     def __str__(self):
+         return self.value
+@@ -164,7 +188,11 @@ class TokenList(Token):
+     def __init__(self, tokens=None):
+         self.tokens = tokens or []
+         [setattr(token, 'parent', self) for token in self.tokens]
+-        super().__init__(None, str(self))
++        # The value of a group is the concatenation of the values of its
++        # children (which are up to date). Using str(self) instead would
++        # flatten the whole subtree again for every new group, which is
++        # quadratic (or worse) for nested groups.
++        super().__init__(None, ''.join(token.value for token in self.tokens))
+         self.is_group = True
+ 
+     def __str__(self):
+@@ -307,7 +335,7 @@ class TokenList(Token):
+     def token_index(self, token, start=0):
+         """Return list index of token."""
+         start = start if isinstance(start, int) else self.token_index(start)
+-        return start + self.tokens[start:].index(token)
++        return self.tokens.index(token, start)
+ 
+     def group_tokens(self, grp_cls, start, end, include_end=True,
+                      extend=False):
+@@ -327,7 +355,10 @@ class TokenList(Token):
+             grp = start
+             grp.tokens.extend(subtokens)
+             del self.tokens[start_idx + 1:end_idx]
+-            grp.value = str(start)
++            # the value of the extended group is its old value plus the
++            # values of the new tokens (avoids re-serializing the whole group
++            # which would be quadratic for long lists)
++            grp.value = grp.value + ''.join(str(t) for t in subtokens)
+         else:
+             subtokens = self.tokens[start_idx:end_idx]
+             grp = grp_cls(subtokens)
+@@ -381,12 +412,39 @@ class TokenList(Token):
+     def get_parent_name(self):
+         """Return name of the parent object if any.
+ 
+-        A parent object is identified by the first occurring dot.
++        A parent object is identified by the last dot of a dotted name,
++        e.g. the parent of ``a.b.c`` is ``b``.
+         """
+-        dot_idx, _ = self.token_next_by(m=(T.Punctuation, '.'))
++        dot_idx = self._get_last_dot_index()
++        if dot_idx is None:
++            # e.g. "a.b.c DESC" wraps the identifier "a.b.c"
++            first = self.token_first(skip_cm=True)
++            if isinstance(first, Identifier) and first is not self:
++                return first.get_parent_name()
++            return None
+         _, prev_ = self.token_prev(dot_idx)
+         return remove_quotes(prev_.value) if prev_ is not None else None
+ 
++    def _get_last_dot_index(self):
++        """Returns the index of the last dot of the leading dotted name
++        (e.g. the second dot in ``a.b.c::int``) or ``None``."""
++        dot_idx = None
++        expect_name = True
++        for idx, token in enumerate(self.tokens):
++            if token.is_whitespace:
++                continue
++            if token.match(T.Punctuation, '.'):
++                dot_idx = idx
++                expect_name = True
++            elif expect_name and (
++                    token.ttype in (T.Name, T.Wildcard, T.String.Symbol)
++                    or token.is_keyword
++                    or isinstance(token, (Identifier, Function))):
++                expect_name = False
++            else:
++                break
++        return dot_idx
++
+     def _get_first_name(self, idx=None, reverse=False, keywords=False,
+                         real_name=False):
+         """Returns the name of the first token with a name"""
+@@ -520,13 +578,21 @@ class Assignment(TokenList):
+     """An assignment like 'var := val;'"""
+ 
+ 
+-class If(TokenList):
++class _DelimitedGroup(TokenList):
++    """A group that starts with M_OPEN and ends with M_CLOSE keywords."""
++
++    @property
++    def _groupable_tokens(self):
++        return self.tokens[1:-1]
++
++
++class If(_DelimitedGroup):
+     """An 'if' clause with possible 'else if' or 'else' parts."""
+     M_OPEN = T.Keyword, 'IF'
+     M_CLOSE = T.Keyword, 'END IF'
+ 
+ 
+-class For(TokenList):
++class For(_DelimitedGroup):
+     """A 'FOR' loop."""
+     M_OPEN = T.Keyword, ('FOR', 'FOREACH')
+     M_CLOSE = T.Keyword, 'END LOOP'
+@@ -570,7 +636,7 @@ class Having(TokenList):
+     M_CLOSE = T.Keyword, ('ORDER BY', 'LIMIT')
+ 
+ 
+-class Case(TokenList):
++class Case(_DelimitedGroup):
+     """A CASE statement with one or more WHEN and possibly an ELSE part."""
+     M_OPEN = T.Keyword, 'CASE'
+     M_CLOSE = T.Keyword, 'END'
+@@ -627,6 +693,8 @@ class Function(NameAliasMixin, TokenList):
+         """Return a list of parameters."""
+         parenthesis = self.token_next_by(i=Parenthesis)[1]
+         result = []
++        if parenthesis is None:
++            return result
+         for token in parenthesis.tokens:
+             if isinstance(token, IdentifierList):
+                 return token.get_identifiers()
+@@ -637,13 +705,13 @@ class Function(NameAliasMixin, TokenList):
+ 
+     def get_window(self):
+         """Return the window if it exists."""
+-        over_clause = self.token_next_by(i=Over)
+-        if not over_clause:
++        _, over_clause = self.token_next_by(i=Over)
++        if over_clause is None:
+             return None
+-        return over_clause[1].tokens[-1]
++        return over_clause.tokens[-1]
+ 
+ 
+-class Begin(TokenList):
++class Begin(_DelimitedGroup):
+     """A BEGIN/END block."""
+     M_OPEN = T.Keyword, 'BEGIN'
+     M_CLOSE = T.Keyword, 'END'
+diff --git a/sqlparse/utils.py b/sqlparse/utils.py
+index 58c0245..9c5babc 100644
+--- a/sqlparse/utils.py
++++ b/sqlparse/utils.py
+@@ -37,17 +37,32 @@ def split_unquoted_newlines(stmt):
+     """Split a string on all unquoted newlines.
+ 
+     Unlike str.splitlines(), this will ignore CR/LF/CR+LF if the requisite
+-    character is inside of a string."""
+-    text = str(stmt)
+-    lines = SPLIT_REGEX.split(text)
++    character is inside of a string.
++
++    *stmt* is either a string or a token list. Strings are tokenized first
++    so that quotes inside other constructs (e.g. an apostrophe in a comment)
++    are not mistaken for the start of a string.
++    """
++    from sqlparse import tokens as T
++
++    if isinstance(stmt, str):
++        from sqlparse import lexer
++        stream = lexer.tokenize(stmt)
++    else:
++        stream = ((token.ttype, token.value) for token in stmt.flatten())
++
+     outputlines = ['']
+-    for line in lines:
+-        if not line:
++    for ttype, value in stream:
++        if ttype is not None and (ttype in T.Literal or ttype in T.Name):
++            # quoted strings and names keep their line breaks
++            outputlines[-1] += value
+             continue
+-        elif LINE_MATCH.match(line):
+-            outputlines.append('')
+-        else:
+-            outputlines[-1] += line
++        parts = LINE_MATCH.split(value)
++        for idx, part in enumerate(parts):
++            if idx % 2:
++                outputlines.append('')
++            else:
++                outputlines[-1] += part
+     return outputlines
+ 
+ 
+@@ -55,8 +70,9 @@ def remove_quotes(val):
+     """Helper that removes surrounding quotes from strings."""
+     if val is None:
+         return
+-    if val[0] in ('"', "'", '`') and val[0] == val[-1]:
+-        val = val[1:-1]
++    if len(val) >= 2 and val[0] in ('"', "'", '`') and val[0] == val[-1]:
++        quote = val[0]
++        val = val[1:-1].replace(quote * 2, quote)
+     return val
+ 
+ 

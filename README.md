@@ -26,6 +26,7 @@ because that's how I got to the ones that work.
 
 | Task | Repo | Type | Result |
 |---|---|---|---|
+| [`tasks/sqlparse-format-edge-cases`](tasks/sqlparse-format-edge-cases) | [sqlparse](https://github.com/andialbrecht/sqlparse) | Bug hunt: fifteen output-escaping, lexer, grouping, crash, quadratic-time and CLI bugs, graded on upstream's tests plus timing checks | **Accepted**: 0 of 3 attempts passed (33, 31, 31 / 35) |
 | [`tasks/babel-cldr-gettext-edge-cases`](tasks/babel-cldr-gettext-edge-cases) | [Babel](https://github.com/python-babel/babel) | Bug hunt: 21 UTS #35/CLDR formatting, parsing, gettext catalog and extraction bugs, graded on upstream's own tests | **Accepted**: 0 of 3 attempts passed (121/155, 151/171, 141/171) |
 | [`tasks/wcwidth-terminal-edge-cases`](tasks/wcwidth-terminal-edge-cases) | [wcwidth](https://github.com/jquast/wcwidth) | Bug hunt: thirteen UAX #29, escape-sequence, `clip()` and `wrap()` bugs, graded on upstream's own tests | **Accepted**: 0 of 3 attempts passed (195, 188, 136 / 235) |
 | [`tasks/platformdirs-xdg-edge-cases`](tasks/platformdirs-xdg-edge-cases) | [platformdirs](https://github.com/tox-dev/platformdirs) | Bug hunt: fourteen XDG, `user-dirs.dirs`, runtime-directory safety and root-handling bugs, graded on upstream's own tests | **Accepted**: 0 of 3 attempts passed (367, 368, 368 / 370); verdict rests on one safety rule, see notes |
