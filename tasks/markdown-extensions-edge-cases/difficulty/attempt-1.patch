@@ -1,0 +1,2912 @@
+diff --git a/markdown/blockparser.py b/markdown/blockparser.py
+index 549c9ec..2bae6e8 100644
+--- a/markdown/blockparser.py
++++ b/markdown/blockparser.py
+@@ -152,9 +152,23 @@ class BlockParser:
+             blocks: The blocks of text to parse.
+ 
+         """
+-        while blocks:
+-            for processor in self.blockprocessors:
+-                if processor.test(parent, blocks[0]):
+-                    if processor.run(parent, blocks) is not False:
+-                        # run returns True or None
+-                        break
++        depth = self.__dict__.get('_depth', 0)
++        if depth > 50 and util.nearing_recursion_limit():
++            # The document is nested too deeply to be parsed any further. Keep the text as a paragraph
++            # rather than failing.
++            text = '\n\n'.join(block for block in blocks if block.strip())
++            blocks[:] = []
++            if text:
++                p = etree.SubElement(parent, 'p')
++                p.text = text.strip('\n')
++            return
++        self._depth = depth + 1
++        try:
++            while blocks:
++                for processor in self.blockprocessors:
++                    if processor.test(parent, blocks[0]):
++                        if processor.run(parent, blocks) is not False:
++                            # run returns True or None
++                            break
++        finally:
++            self._depth = depth
+diff --git a/markdown/blockprocessors.py b/markdown/blockprocessors.py
+index 89e9d33..3aa5ddb 100644
+--- a/markdown/blockprocessors.py
++++ b/markdown/blockprocessors.py
+@@ -39,6 +39,40 @@ if TYPE_CHECKING:  # pragma: no cover
+ logger = logging.getLogger('MARKDOWN')
+ 
+ 
++class TailMiss:
++    """
++    Remember the last block in which a line based pattern was not found.
++
++    Many block processors search a whole block for a line matching their syntax, handle the first
++    match and put the remaining lines back as a new block. Searching the remaining lines again and
++    again would take quadratic time. When a pattern which only matches whole lines (that is, it does
++    not depend on anything before the start of a line) was not found in a block, it can not be found
++    in any block made of the trailing lines of that block either.
++    """
++
++    __slots__ = ('texts',)
++
++    SIZE = 4
++
++    def __init__(self) -> None:
++        self.texts: list[str] = []
++
++    def known(self, block: str) -> bool:
++        """ Return `True` if `block` is known not to contain the pattern. """
++        n = len(block)
++        for text in self.texts:
++            if text is block or (
++                n <= len(text) and text.endswith(block) and (n == len(text) or text[-n - 1] == '\n')
++            ):
++                return True
++        return False
++
++    def remember(self, block: str) -> None:
++        """ Remember that `block` does not contain the pattern. """
++        self.texts.insert(0, block)
++        del self.texts[self.SIZE:]
++
++
+ def build_block_parser(md: Markdown, **kwargs: Any) -> BlockParser:
+     """ Build the default block parser used by Markdown. """
+     parser = BlockParser(md)
+@@ -86,16 +120,67 @@ class BlockProcessor:
+         """ Remove a tab from the front of each line of the given text. """
+         if length is None:
+             length = self.tab_length
++        prefix = ' ' * length
+         newtext = []
+-        lines = text.split('\n')
+-        for line in lines:
+-            if line.startswith(' ' * length):
++        pos = 0
++        while True:
++            end = text.find('\n', pos)
++            line = text[pos:] if end == -1 else text[pos:end]
++            if line.startswith(prefix):
+                 newtext.append(line[length:])
+             elif not line.strip():
+                 newtext.append('')
+             else:
+-                break
+-        return '\n'.join(newtext), '\n'.join(lines[len(newtext):])
++                return '\n'.join(newtext), text[pos:]
++            if end == -1:
++                return '\n'.join(newtext), ''
++            pos = end + 1
++
++    def _tail_unclaimed(self, parent: etree.Element, block: str, start: int) -> bool:
++        """
++        Return `True` if no processor which runs before this one would claim `block[start:]`.
++
++        This is used by processors which handle the first item of a block and would normally put the
++        remaining lines back as a new block, only to be passed back to them after all other processors
++        tested it. Processing several items at once avoids quadratic run time on long blocks. It must only
++        be used when `block` itself was passed through all processors before this one (and `start` is the
++        start of a line), and it only returns `True` if the outcome is known to be the same.
++
++        A processor declares how its test behaves with the `TAIL_TEST` class attribute (not inherited):
++
++        * `'lines'`: it only looks for lines matching its syntax anywhere in the block. As it did not
++          claim `block`, it will not claim trailing lines of `block` either.
++        * `'head'`: it only looks at the first few lines of the block.
++        * `'custom'`: its `tail_claims(parent, head)` method tells whether it would claim a block
++          starting with the lines `head`.
++
++        For any other processor `False` is returned.
++        """
++        head = None
++        for processor in self.parser.blockprocessors:
++            if processor is self:
++                return True
++            kind = type(processor).__dict__.get('TAIL_TEST')
++            if kind == 'lines':
++                continue
++            if kind not in ('head', 'custom'):
++                return False
++            if head is None:
++                end = start
++                for _ in range(3):
++                    end = block.find('\n', end) + 1
++                    if not end:
++                        end = len(block)
++                        break
++                head = block[start:end]
++                if end < len(block) and head.endswith('\n'):
++                    head = head[:-1]
++            if kind == 'custom':
++                if processor.tail_claims(parent, head):
++                    return False
++            elif processor.test(parent, head):
++                return False
++        return False
+ 
+     def looseDetab(self, text: str, level: int = 1) -> str:
+         """ Remove a tab from front of lines but allowing dedented lines. """
+@@ -162,6 +247,8 @@ class ListIndentProcessor(BlockProcessor):
+ 
+     """
+ 
++    TAIL_TEST = 'head'
++
+     ITEM_TYPES = ['li']
+     """ List of tags used for list items. """
+     LIST_TYPES = ['ul', 'ol']
+@@ -251,6 +338,8 @@ class ListIndentProcessor(BlockProcessor):
+ class CodeBlockProcessor(BlockProcessor):
+     """ Process code blocks. """
+ 
++    TAIL_TEST = 'head'
++
+     def test(self, parent: etree.Element, block: str) -> bool:
+         return block.startswith(' '*self.tab_length)
+ 
+@@ -284,10 +373,18 @@ class CodeBlockProcessor(BlockProcessor):
+ class BlockQuoteProcessor(BlockProcessor):
+     """ Process blockquotes. """
+ 
++    TAIL_TEST = 'lines'
++
+     RE = re.compile(r'(^|\n)[ ]{0,3}>[ ]?(.*)')
+ 
+     def test(self, parent: etree.Element, block: str) -> bool:
+-        return bool(self.RE.search(block)) and not util.nearing_recursion_limit()
++        miss = self.__dict__.setdefault('_miss', TailMiss())
++        if miss.known(block):
++            return False
++        if not self.RE.search(block):
++            miss.remember(block)
++            return False
++        return not util.nearing_recursion_limit()
+ 
+     def run(self, parent: etree.Element, blocks: list[str]) -> None:
+         block = blocks.pop(0)
+@@ -327,6 +424,8 @@ class BlockQuoteProcessor(BlockProcessor):
+ class OListProcessor(BlockProcessor):
+     """ Process ordered list blocks. """
+ 
++    TAIL_TEST = 'head'
++
+     TAG: str = 'ol'
+     """ The tag used for the wrapping element. """
+     STARTSWITH: str = '1'
+@@ -445,6 +544,8 @@ class OListProcessor(BlockProcessor):
+ class UListProcessor(OListProcessor):
+     """ Process unordered list blocks. """
+ 
++    TAIL_TEST = 'head'
++
+     TAG: str = 'ul'
+     """ The tag used for the wrapping element. """
+ 
+@@ -457,11 +558,19 @@ class UListProcessor(OListProcessor):
+ class HashHeaderProcessor(BlockProcessor):
+     """ Process Hash Headers. """
+ 
++    TAIL_TEST = 'lines'
++
+     # Detect a header at start of any line in block
+     RE = re.compile(r'(?:^|\n)(?P<level>#{1,6})(?P<header>(?:\\.|[^\\])*?)#*(?:\n|$)')
+ 
+     def test(self, parent: etree.Element, block: str) -> bool:
+-        return bool(self.RE.search(block))
++        miss = self.__dict__.setdefault('_miss', TailMiss())
++        if miss.known(block):
++            return False
++        if self.RE.search(block):
++            return True
++        miss.remember(block)
++        return False
+ 
+     def run(self, parent: etree.Element, blocks: list[str]) -> None:
+         block = blocks.pop(0)
+@@ -493,6 +602,8 @@ class HashHeaderProcessor(BlockProcessor):
+ class SetextHeaderProcessor(BlockProcessor):
+     """ Process Setext-style Headers. """
+ 
++    TAIL_TEST = 'head'
++
+     # Detect Setext-style header. Must be first 2 lines of block.
+     RE = re.compile(r'^.*?\n(?:=+|-+)[ ]*(\n|$)', re.MULTILINE)
+ 
+@@ -500,7 +611,7 @@ class SetextHeaderProcessor(BlockProcessor):
+         return bool(self.RE.match(block))
+ 
+     def run(self, parent: etree.Element, blocks: list[str]) -> None:
+-        lines = blocks.pop(0).split('\n')
++        lines = blocks.pop(0).split('\n', 2)
+         # Determine level. `=` is 1 and `-` is 2.
+         if lines[1].startswith('='):
+             level = 1
+@@ -510,12 +621,14 @@ class SetextHeaderProcessor(BlockProcessor):
+         h.text = lines[0].strip()
+         if len(lines) > 2:
+             # Block contains additional lines. Add to  master blocks for later.
+-            blocks.insert(0, '\n'.join(lines[2:]))
++            blocks.insert(0, lines[2])
+ 
+ 
+ class HRProcessor(BlockProcessor):
+     """ Process Horizontal Rules. """
+ 
++    TAIL_TEST = 'lines'
++
+     # Python's `re` module doesn't officially support atomic grouping. However you can fake it.
+     # See https://stackoverflow.com/a/13577411/866026
+     RE = r'^[ ]{0,3}(?=(?P<atomicgroup>(-+[ ]{0,2}){3,}|(_+[ ]{0,2}){3,}|(\*+[ ]{0,2}){3,}))(?P=atomicgroup)[ ]*$'
+@@ -523,11 +636,15 @@ class HRProcessor(BlockProcessor):
+     SEARCH_RE = re.compile(RE, re.MULTILINE)
+ 
+     def test(self, parent: etree.Element, block: str) -> bool:
++        miss = self.__dict__.setdefault('_miss', TailMiss())
++        if miss.known(block):
++            return False
+         m = self.SEARCH_RE.search(block)
+         if m:
+             # Save match object on class instance so we can use it later.
+             self.match = m
+             return True
++        miss.remember(block)
+         return False
+ 
+     def run(self, parent: etree.Element, blocks: list[str]) -> None:
+@@ -550,6 +667,8 @@ class HRProcessor(BlockProcessor):
+ class EmptyBlockProcessor(BlockProcessor):
+     """ Process blocks that are empty or start with an empty line. """
+ 
++    TAIL_TEST = 'head'
++
+     def test(self, parent: etree.Element, block: str) -> bool:
+         return not block or block.startswith('\n')
+ 
+@@ -585,13 +704,28 @@ class ReferenceProcessor(BlockProcessor):
+         return True
+ 
+     def run(self, parent: etree.Element, blocks: list[str]) -> bool:
++        miss = self.__dict__.setdefault('_miss', TailMiss())
++        if miss.known(blocks[0]):
++            return False
+         block = blocks.pop(0)
+         m = self.RE.search(block)
+         if m:
+-            id = m.group(1).strip().lower()
+-            link = m.group(2).lstrip('<').rstrip('>')
+-            title = m.group(5) or m.group(6)
+-            self.parser.md.references[id] = (link, title)
++            if not block[:m.start()].strip():
++                # Handle any following references at the start of the remaining lines in one go.
++                while True:
++                    self._store(m)
++                    start = m.end()
++                    length = len(block)
++                    while start < length and block[start] == '\n':
++                        start += 1
++                    m2 = self.RE.match(block, start) if start < length else None
++                    if m2 is None or not self._tail_unclaimed(parent, block, start):
++                        break
++                    m = m2
++                if block[m.end():].strip():
++                    blocks.insert(0, block[m.end():].lstrip('\n'))
++                return True
++            self._store(m)
+             if block[m.end():].strip():
+                 # Add any content after match back to blocks as separate block
+                 blocks.insert(0, block[m.end():].lstrip('\n'))
+@@ -600,9 +734,17 @@ class ReferenceProcessor(BlockProcessor):
+                 blocks.insert(0, block[:m.start()].rstrip('\n'))
+             return True
+         # No match. Restore block.
++        miss.remember(block)
+         blocks.insert(0, block)
+         return False
+ 
++    def _store(self, m: re.Match[str]) -> None:
++        """ Store the reference matched by `m`. """
++        id = m.group(1).strip().lower()
++        link = m.group(2).lstrip('<').rstrip('>')
++        title = m.group(5) or m.group(6)
++        self.parser.md.references[id] = (link, title)
++
+ 
+ class ParagraphProcessor(BlockProcessor):
+     """ Process Paragraph blocks. """
+diff --git a/markdown/extensions/abbr.py b/markdown/extensions/abbr.py
+index 9f60981..f2afadf 100644
+--- a/markdown/extensions/abbr.py
++++ b/markdown/extensions/abbr.py
+@@ -23,7 +23,7 @@ for details.
+ from __future__ import annotations
+ 
+ from . import Extension
+-from ..blockprocessors import BlockProcessor
++from ..blockprocessors import BlockProcessor, TailMiss
+ from ..inlinepatterns import InlineProcessor
+ from ..treeprocessors import Treeprocessor
+ from ..util import AtomicString, deprecated
+@@ -103,36 +103,82 @@ class AbbrTreeprocessor(Treeprocessor):
+         return abbr
+ 
+     def iter_element(self, el: etree.Element, parent: etree.Element | None = None) -> None:
+-        ''' Recursively iterate over elements, run regex on text and wrap matches in `abbr` tags. '''
+-        for child in reversed(el):
+-            self.iter_element(child, el)
+-        if text := el.text:
+-            if not isinstance(text, AtomicString):
+-                for m in reversed(list(self.RE.finditer(text))):
+-                    if self.abbrs[m.group(0)]:
+-                        abbr = self.create_element(self.abbrs[m.group(0)], m.group(0), text[m.end():])
+-                        el.insert(0, abbr)
+-                        text = text[:m.start()]
+-                el.text = text
+-        if parent is not None and el.tail:
+-            tail = el.tail
+-            index = list(parent).index(el) + 1
+-            if not isinstance(tail, AtomicString):
+-                for m in reversed(list(self.RE.finditer(tail))):
+-                    abbr = self.create_element(self.abbrs[m.group(0)], m.group(0), tail[m.end():])
+-                    parent.insert(index, abbr)
+-                    tail = tail[:m.start()]
+-                el.tail = tail
++        ''' Iterate over elements (last child first), run regex on text and wrap matches in `abbr` tags. '''
++        index = list(parent).index(el) if parent is not None else -1
++        stack: list[tuple[etree.Element, etree.Element | None, int, bool]] = [(el, parent, index, False)]
++        while stack:
++            el, parent, index, visited = stack.pop()
++            if not visited:
++                stack.append((el, parent, index, True))
++                # Children are pushed in order so that the last child is processed first.
++                # Elements are only ever inserted after the element being processed, so the
++                # indexes of the children which have not been processed yet remain valid.
++                stack.extend((child, el, i, False) for i, child in enumerate(el))
++                continue
++            if text := el.text:
++                if not isinstance(text, AtomicString):
++                    for m in reversed(list(self.RE.finditer(text))):
++                        if self.abbrs[m.group(0)]:
++                            abbr = self.create_element(self.abbrs[m.group(0)], m.group(0), text[m.end():])
++                            el.insert(0, abbr)
++                            text = text[:m.start()]
++                    el.text = text
++            if parent is not None and el.tail:
++                tail = el.tail
++                if not isinstance(tail, AtomicString):
++                    for m in reversed(list(self.RE.finditer(tail))):
++                        abbr = self.create_element(self.abbrs[m.group(0)], m.group(0), tail[m.end():])
++                        parent.insert(index + 1, abbr)
++                        tail = tail[:m.start()]
++                    el.tail = tail
++
++    @staticmethod
++    def _build_regex(abbrs: list[str]) -> re.Pattern[str]:
++        """
++        Build a regular expression matching any of the abbreviations, preferring the longest one.
++
++        The abbreviations are arranged in a trie so that the time needed to try a position does not
++        depend on the number of abbreviations.
++        """
++        trie: dict = {}
++        for abbr in abbrs:
++            node = trie
++            for char in abbr:
++                node = node.setdefault(char, {})
++            node[''] = None
++
++        def to_regex(node: dict) -> str:
++            parts = []
++            # Follow chains of single characters without creating groups.
++            while True:
++                keys = [k for k in node if k != '']
++                if len(keys) == 1 and '' not in node:
++                    parts.append(re.escape(keys[0]))
++                    node = node[keys[0]]
++                    continue
++                break
++            branches = [re.escape(k) + to_regex(node[k]) for k in sorted(keys)]
++            if branches:
++                group = '(?:{})'.format('|'.join(branches))
++                parts.append(group + '?' if '' in node else group)
++            return ''.join(parts)
++
++        try:
++            return re.compile(r'\b(?:{})\b'.format(to_regex(trie)))
++        except RecursionError:  # pragma: no cover
++            abbrs = sorted(abbrs, key=len, reverse=True)
++            return re.compile(r'\b(?:{})\b'.format('|'.join(re.escape(key) for key in abbrs)))
+ 
+     def run(self, root: etree.Element) -> etree.Element | None:
+         ''' Step through tree to find known abbreviations. '''
+         if not self.abbrs:
+             # No abbreviations defined. Skip running processor.
+             return
++        keys = [key for key in self.abbrs if key]
++        if not keys:
++            return
+         # Build and compile regex
+-        abbr_list = list(self.abbrs.keys())
+-        abbr_list.sort(key=len, reverse=True)
+-        self.RE = re.compile(f"\\b(?:{ '|'.join(re.escape(key) for key in abbr_list) })\\b")
++        self.RE = self._build_regex(keys)
+         # Step through tree and modify on matches
+         self.iter_element(root)
+ 
+@@ -140,7 +186,9 @@ class AbbrTreeprocessor(Treeprocessor):
+ class AbbrBlockprocessor(BlockProcessor):
+     """ Parse text for abbreviation references. """
+ 
+-    RE = re.compile(r'^[*]\[(?P<abbr>[^\\]*?)\][ ]?:[ ]*\n?[ ]*(?P<title>.*)$', re.MULTILINE)
++    TAIL_TEST = 'lines'
++
++    RE = re.compile(r'^[*]\[(?P<abbr>[^\\\n]*?)\][ ]?:[ ]*\n?[ ]*(?P<title>.*)$', re.MULTILINE)
+ 
+     def __init__(self, parser: BlockParser, abbrs: dict):
+         self.abbrs: dict = abbrs
+@@ -149,29 +197,56 @@ class AbbrBlockprocessor(BlockProcessor):
+     def test(self, parent: etree.Element, block: str) -> bool:
+         return True
+ 
++    def _store(self, m: re.Match[str]) -> bool:
++        """ Store the abbreviation matched by `m`. Return `False` if it is not a valid definition. """
++        abbr = m.group('abbr').strip()
++        title = m.group('title').strip()
++        if not (title and abbr):
++            return False
++        if title == "''" or title == '""':
++            self.abbrs.pop(abbr, None)
++        else:
++            self.abbrs[abbr] = title
++        return True
++
+     def run(self, parent: etree.Element, blocks: list[str]) -> bool:
+         """
+         Find and remove all abbreviation references from the text.
+         Each reference is added to the abbreviation collection.
+ 
+         """
++        miss = self.__dict__.setdefault('_miss', TailMiss())
++        if miss.known(blocks[0]):
++            return False
+         block = blocks.pop(0)
+         m = self.RE.search(block)
+         if m:
+-            abbr = m.group('abbr').strip()
+-            title = m.group('title').strip()
+-            if title and abbr:
+-                if title == "''" or title == '""':
+-                    self.abbrs.pop(abbr, None)
+-                else:
+-                    self.abbrs[abbr] = title
++            if self._store(m):
++                first = m.start()
++                if not block[:first].strip():
++                    # Handle any following definitions at the start of the remaining lines in one go.
++                    length = len(block)
++                    while True:
++                        start = m.end()
++                        while start < length and block[start] == '\n':
++                            start += 1
++                        m2 = self.RE.match(block, start) if start < length else None
++                        if (
++                            m2 is None or not m2.group('abbr').strip() or not m2.group('title').strip() or
++                            not self._tail_unclaimed(parent, block, start)
++                        ):
++                            break
++                        self._store(m2)
++                        m = m2
+                 if block[m.end():].strip():
+                     # Add any content after match back to blocks as separate block
+                     blocks.insert(0, block[m.end():].lstrip('\n'))
+-                if block[:m.start()].strip():
++                if block[:first].strip():
+                     # Add any content before match back to blocks as separate block
+-                    blocks.insert(0, block[:m.start()].rstrip('\n'))
++                    blocks.insert(0, block[:first].rstrip('\n'))
+                 return True
++        else:
++            miss.remember(block)
+         # No match. Restore block.
+         blocks.insert(0, block)
+         return False
+diff --git a/markdown/extensions/admonition.py b/markdown/extensions/admonition.py
+index 37a7136..1ba4386 100644
+--- a/markdown/extensions/admonition.py
++++ b/markdown/extensions/admonition.py
+@@ -28,7 +28,7 @@ for details.
+ from __future__ import annotations
+ 
+ from . import Extension
+-from ..blockprocessors import BlockProcessor
++from ..blockprocessors import BlockProcessor, TailMiss
+ import xml.etree.ElementTree as etree
+ import re
+ from typing import TYPE_CHECKING
+@@ -129,11 +129,28 @@ class AdmonitionProcessor(BlockProcessor):
+         return sibling, block, the_rest
+ 
+     def test(self, parent: etree.Element, block: str) -> bool:
++        miss = self.__dict__.setdefault('_miss', TailMiss())
++        if not miss.known(block):
++            if self.RE.search(block):
++                return True
++            miss.remember(block)
++        return self.parse_content(parent, block)[0] is not None
+ 
+-        if self.RE.search(block):
+-            return True
+-        else:
+-            return self.parse_content(parent, block)[0] is not None
++    TAIL_TEST = 'custom'
++
++    def tail_claims(self, parent: etree.Element, head: str) -> bool:
++        """
++        Return `True` if a block starting with the lines `head` would be claimed.
++
++        Only used for the trailing lines of a block this processor did not claim, so the
++        admonition syntax itself can not be present. The processor's state is left untouched.
++        """
++        saved = (self.current_sibling, self.content_indent)
++        self.current_sibling = None
++        try:
++            return self.parse_content(parent, head)[0] is not None
++        finally:
++            self.current_sibling, self.content_indent = saved
+ 
+     def run(self, parent: etree.Element, blocks: list[str]) -> None:
+         block = blocks.pop(0)
+diff --git a/markdown/extensions/attr_list.py b/markdown/extensions/attr_list.py
+index 5182880..30426dc 100644
+--- a/markdown/extensions/attr_list.py
++++ b/markdown/extensions/attr_list.py
+@@ -37,12 +37,12 @@ if TYPE_CHECKING:  # pragma: no cover
+ 
+ def _handle_double_quote(s, t):
+     k, v = t.split('=', 1)
+-    return k, v.strip('"')
++    return k, v[1:-1]
+ 
+ 
+ def _handle_single_quote(s, t):
+     k, v = t.split('=', 1)
+-    return k, v.strip("'")
++    return k, v[1:-1]
+ 
+ 
+ def _handle_key_value(s, t):
+@@ -100,6 +100,16 @@ class AttrListTreeprocessor(Treeprocessor):
+                          r'\uf900-\ufdcf\ufdf0-\ufffd'
+                          r'\:\-\.0-9\u00b7\u0300-\u036f\u203f-\u2040]+')
+ 
++    @staticmethod
++    def _search(RE: re.Pattern[str], text: str) -> re.Match[str] | None:
++        """ Search for an attribute list at the end of `text`. """
++        # The attribute list must close the text. Checking this first avoids scanning
++        # the text again and again for every opening brace.
++        end = text[:-1] if text.endswith('\n') else text
++        if not end.rstrip(' ').endswith('}'):
++            return None
++        return RE.search(text)
++
+     def run(self, doc: Element) -> None:
+         for elem in doc.iter():
+             if self.md.is_block_level(elem.tag):
+@@ -118,25 +128,25 @@ class AttrListTreeprocessor(Treeprocessor):
+                             break
+                     if pos is None and elem[-1].tail:
+                         # use tail of last child. no `ul` or `ol`.
+-                        m = RE.search(elem[-1].tail)
++                        m = self._search(RE, elem[-1].tail)
+                         if m:
+                             if not self.assign_attrs(elem, m.group(1), strict=True):
+                                 elem[-1].tail = elem[-1].tail[:m.start()]
+                     elif pos is not None and pos > 0 and elem[pos-1].tail:
+                         # use tail of last child before `ul` or `ol`
+-                        m = RE.search(elem[pos-1].tail)
++                        m = self._search(RE, elem[pos-1].tail)
+                         if m:
+                             if not self.assign_attrs(elem, m.group(1), strict=True):
+                                 elem[pos-1].tail = elem[pos-1].tail[:m.start()]
+                     elif elem.text:
+                         # use text. `ul` is first child.
+-                        m = RE.search(elem.text)
++                        m = self._search(RE, elem.text)
+                         if m:
+                             if not self.assign_attrs(elem, m.group(1), strict=True):
+                                 elem.text = elem.text[:m.start()]
+                 elif len(elem) and elem[-1].tail:
+                     # has children. Get from tail of last child
+-                    m = RE.search(elem[-1].tail)
++                    m = self._search(RE, elem[-1].tail)
+                     if m:
+                         if not self.assign_attrs(elem, m.group(1), strict=True):
+                             elem[-1].tail = elem[-1].tail[:m.start()]
+@@ -145,7 +155,7 @@ class AttrListTreeprocessor(Treeprocessor):
+                                 elem[-1].tail = elem[-1].tail.rstrip('#').rstrip()
+                 elif elem.text:
+                     # no children. Get from text.
+-                    m = RE.search(elem.text)
++                    m = self._search(RE, elem.text)
+                     if m:
+                         if not self.assign_attrs(elem, m.group(1), strict=True):
+                             elem.text = elem.text[:m.start()]
+diff --git a/markdown/extensions/codehilite.py b/markdown/extensions/codehilite.py
+index ccf7924..22a73e9 100644
+--- a/markdown/extensions/codehilite.py
++++ b/markdown/extensions/codehilite.py
+@@ -24,6 +24,7 @@ from __future__ import annotations
+ from . import Extension
+ from ..treeprocessors import Treeprocessor
+ from ..util import parseBoolValue
++from ..serializers import _escape_attrib_html
+ from typing import TYPE_CHECKING, Callable, Any
+ 
+ if TYPE_CHECKING:  # pragma: no cover
+@@ -184,9 +185,9 @@ class CodeHilite:
+                 classes.append('linenums')
+             class_str = ''
+             if classes:
+-                class_str = ' class="{}"'.format(' '.join(classes))
++                class_str = ' class="{}"'.format(_escape_attrib_html(' '.join(classes)))
+             return '<pre class="{}"><code{}>{}\n</code></pre>\n'.format(
+-                self.options['cssclass'],
++                _escape_attrib_html(str(self.options['cssclass'])),
+                 class_str,
+                 txt
+             )
+diff --git a/markdown/extensions/def_list.py b/markdown/extensions/def_list.py
+index 03d8b9c..ffdf3eb 100644
+--- a/markdown/extensions/def_list.py
++++ b/markdown/extensions/def_list.py
+@@ -22,7 +22,7 @@ for details.
+ from __future__ import annotations
+ 
+ from . import Extension
+-from ..blockprocessors import BlockProcessor, ListIndentProcessor
++from ..blockprocessors import BlockProcessor, ListIndentProcessor, TailMiss
+ import xml.etree.ElementTree as etree
+ import re
+ 
+@@ -30,11 +30,19 @@ import re
+ class DefListProcessor(BlockProcessor):
+     """ Process Definition Lists. """
+ 
++    TAIL_TEST = 'lines'
++
+     RE = re.compile(r'(^|\n)[ ]{0,3}:[ ]{1,3}(.*?)(\n|$)')
+     NO_INDENT_RE = re.compile(r'^[ ]{0,3}[^ :]')
+ 
+     def test(self, parent: etree.Element, block: str) -> bool:
+-        return bool(self.RE.search(block))
++        miss = self.__dict__.setdefault('_miss', TailMiss())
++        if miss.known(block):
++            return False
++        if self.RE.search(block):
++            return True
++        miss.remember(block)
++        return False
+ 
+     def run(self, parent: etree.Element, blocks: list[str]) -> bool | None:
+ 
+@@ -45,7 +53,12 @@ class DefListProcessor(BlockProcessor):
+         block = raw_block[m.end():]
+         no_indent = self.NO_INDENT_RE.match(block)
+         if no_indent:
+-            d, theRest = (block, None)
++            if self.RE.search(block):
++                # The following lines are the term(s) of another definition.
++                d, theRest = ('', block)
++            else:
++                # Lazy continuation of the definition.
++                d, theRest = (block, None)
+         else:
+             d, theRest = self.detab(block)
+         if d:
+@@ -93,6 +106,8 @@ class DefListProcessor(BlockProcessor):
+ class DefListIndentProcessor(ListIndentProcessor):
+     """ Process indented children of definition list items. """
+ 
++    TAIL_TEST = 'head'
++
+     # Definition lists need to be aware of all list types
+     ITEM_TYPES = ['dd', 'li']
+     """ Include `dd` in list item types. """
+diff --git a/markdown/extensions/fenced_code.py b/markdown/extensions/fenced_code.py
+index 603f0bc..d74d4dc 100644
+--- a/markdown/extensions/fenced_code.py
++++ b/markdown/extensions/fenced_code.py
+@@ -25,7 +25,7 @@ from textwrap import dedent
+ from . import Extension
+ from ..preprocessors import Preprocessor
+ from .codehilite import CodeHilite, CodeHiliteExtension, parse_hl_lines
+-from .attr_list import get_attrs_and_remainder, AttrListExtension
++from .attr_list import get_attrs_and_remainder, AttrListExtension, AttrListTreeprocessor
+ from ..util import parseBoolValue
+ from ..serializers import _escape_attrib_html
+ import re
+@@ -58,6 +58,29 @@ class FencedCodeExtension(Extension):
+         md.preprocessors.register(FencedBlockPreprocessor(md, self.getConfigs()), 'fenced_code_block', 25)
+ 
+ 
++class _FencedMatch:
++    """ The parts of a fenced block found by `FencedBlockPreprocessor._search`. """
++
++    def __init__(self, opening: re.Match[str], code_start: int, code_end: int, end: int):
++        self.opening = opening
++        self.code_start = code_start
++        self.code_end = code_end
++        self._end = end
++
++    def group(self, name: str) -> str | None:
++        if name == 'code':
++            return self.opening.string[self.code_start:self.code_end]
++        return self.opening.group(name)
++
++    def start(self) -> int:
++        return self.opening.start()
++
++    def end(self, name: str | None = None) -> int:
++        if name is None:
++            return self._end
++        return self.opening.end(name)
++
++
+ class FencedBlockPreprocessor(Preprocessor):
+     """ Find and extract fenced code blocks. """
+ 
+@@ -74,6 +97,37 @@ class FencedBlockPreprocessor(Preprocessor):
+         re.MULTILINE | re.DOTALL | re.VERBOSE
+     )
+ 
++    # The opening line of a fenced block (see `FENCED_BLOCK_RE`).
++    FENCE_OPEN_RE = re.compile(
++        dedent(r'''
++            (?P<fence>^(?:~{3,}+|`{3,}+))[ ]*                        # opening fence
++            ((\{(?P<attrs>[^\n]*)\})|                                # (optional {attrs} or
++            (\.?(?P<lang>[\w#.+-]*)[ ]*)?                            # optional (.)lang
++            (hl_lines=(?P<quot>"|')(?P<hl_lines>[^\n]*?)(?P=quot)[ ]*)?) # optional hl_lines)
++            \n                                                       # newline (end of opening fence)
++        '''),
++        re.MULTILINE | re.VERBOSE
++    )
++
++    def _search(self, text: str, index: int) -> _FencedMatch | None:
++        """
++        Find the next fenced block. Same as `FENCED_BLOCK_RE.search(text, index)` but in linear time:
++        an opening fence without a closing fence does not cause the rest of the text to be scanned again.
++        """
++        no_close: dict[str, int] = self._no_close
++        while True:
++            m = self.FENCE_OPEN_RE.search(text, index)
++            if m is None:
++                return None
++            fence = m.group('fence')
++            code_start = m.end()
++            if no_close.get(fence, len(text) + 1) > code_start:
++                close = re.compile(r'(?<=\n){}[ ]*$'.format(re.escape(fence)), re.MULTILINE).search(text, code_start)
++                if close is not None:
++                    return _FencedMatch(m, code_start, close.start(), close.end())
++                no_close[fence] = min(code_start, no_close.get(fence, code_start))
++            index = m.start() + 1
++
+     def __init__(self, md: Markdown, config: dict[str, Any]):
+         super().__init__(md)
+         self.config = config
+@@ -103,16 +157,20 @@ class FencedBlockPreprocessor(Preprocessor):
+ 
+         text = "\n".join(lines)
+         index = 0
++        self._no_close = {}
+         while 1:
+-            m = self.FENCED_BLOCK_RE.search(text, index)
++            m = self._search(text, index)
+             if m:
+                 lang, id, classes, config = None, '', [], {}
++                raw_attrs: dict[str, str] = {}
+                 if m.group('attrs'):
+                     attrs, remainder = get_attrs_and_remainder(m.group('attrs'))
+                     if remainder:  # Does not have correctly matching curly braces, so the syntax is invalid.
+                         index = m.end('attrs')  # Explicitly skip over this, to prevent an infinite loop.
+                         continue
+                     id, classes, config = self.handle_attrs(attrs)
++                    # Keep the values as the author wrote them for output as attributes.
++                    raw_attrs = {k: v for k, v in attrs if k not in ('id', '.')}
+                     if len(classes):
+                         lang = classes.pop(0)
+                 else:
+@@ -135,14 +193,22 @@ class FencedBlockPreprocessor(Preprocessor):
+                             ' '.join(classes),
+                             local_config['css_class']
+                         )
+-                    highliter = CodeHilite(
+-                        m.group('code'),
+-                        lang=lang,
+-                        style=local_config.pop('pygments_style', 'default'),
+-                        **local_config
+-                    )
+-
+-                    code = highliter.hilite(shebang=False)
++                    style = local_config.pop('pygments_style', 'default')
++                    # These names are used by `CodeHilite` itself and can not be passed as options.
++                    for key in ('src', 'lang', 'style'):
++                        local_config.pop(key, None)
++                    try:
++                        highliter = CodeHilite(m.group('code'), lang=lang, style=style, **local_config)
++                        code = highliter.hilite(shebang=False)
++                    except Exception:
++                        # An option given in the attributes was rejected by Pygments.
++                        # Highlight without the options from the attributes.
++                        base_config = self.codehilite_conf.copy()
++                        base_config.pop('pygments_style', None)
++                        base_config['css_class'] = local_config['css_class']
++                        if 'hl_lines' in config:
++                            base_config['hl_lines'] = config['hl_lines']
++                        code = CodeHilite(m.group('code'), lang=lang, style=style, **base_config).hilite(shebang=False)
+                 else:
+                     id_attr = lang_attr = class_attr = kv_pairs = ''
+                     if lang:
+@@ -157,7 +223,8 @@ class FencedBlockPreprocessor(Preprocessor):
+                         # pairs were defined on the code block, and the `use_pygments` key was not set to `True`. The
+                         # `use_pygments` key could be either set to `False` or not defined. It is omitted from output.
+                         kv_pairs = ''.join(
+-                            f' {k}="{_escape_attrib_html(v)}"' for k, v in config.items() if k != 'use_pygments'
++                            f' {self._sanitize_name(k)}="{_escape_attrib_html(v)}"'
++                            for k, v in raw_attrs.items() if k != 'use_pygments' and self._sanitize_name(k)
+                         )
+                     code = self._escape(m.group('code'))
+                     code = f'<pre{id_attr}{class_attr}><code{lang_attr}{kv_pairs}>{code}</code></pre>'
+@@ -188,6 +255,11 @@ class FencedBlockPreprocessor(Preprocessor):
+                 configs[k] = v
+         return id, classes, configs
+ 
++    @staticmethod
++    def _sanitize_name(name: str) -> str:
++        """ Sanitize an attribute name (see `AttrListTreeprocessor.sanitize_name`). """
++        return AttrListTreeprocessor.NAME_RE.sub('_', name)
++
+     def _escape(self, txt: str) -> str:
+         """ basic html escaping """
+         txt = txt.replace('&', '&amp;')
+diff --git a/markdown/extensions/footnotes.py b/markdown/extensions/footnotes.py
+index 1aa5fcb..55e9e75 100644
+--- a/markdown/extensions/footnotes.py
++++ b/markdown/extensions/footnotes.py
+@@ -20,7 +20,7 @@ for details.
+ from __future__ import annotations
+ 
+ from . import Extension
+-from ..blockprocessors import BlockProcessor
++from ..blockprocessors import BlockProcessor, TailMiss
+ from ..inlinepatterns import InlineProcessor
+ from ..treeprocessors import Treeprocessor
+ from ..postprocessors import Postprocessor
+@@ -103,7 +103,7 @@ class FootnoteExtension(Extension):
+         md.parser.blockprocessors.register(FootnoteBlockProcessor(self), 'footnote', 17)
+ 
+         # Insert an inline pattern before `ImageReferencePattern`
+-        FOOTNOTE_RE = r'\[\^([^\]]*)\]'  # blah blah [^1] blah
++        FOOTNOTE_RE = r'\[\^'  # blah blah [^1] blah (the label is found by the processor)
+         md.inlinePatterns.register(FootnoteInlineProcessor(FOOTNOTE_RE, self), 'footnote', 175)
+         # Insert a tree-processor that would actually add the footnote div
+         # This must be before all other tree-processors (i.e., `inline` and
+@@ -128,6 +128,8 @@ class FootnoteExtension(Extension):
+     def reset(self) -> None:
+         """ Clear footnotes on reset, and prepare for distinct document. """
+         self.footnote_order: list[str] = []
++        self._footnote_order_index: dict[str, int] = {}
++        self._footnote_index: tuple[int, dict[str, int]] = (0, {})
+         self.footnotes: OrderedDict[str, str] = OrderedDict()
+         self.unique_prefix += 1
+         self.found_refs = {}
+@@ -139,6 +141,17 @@ class FootnoteExtension(Extension):
+             return reference
+ 
+         original_ref = reference
++        count = self.found_refs.get(original_ref, 0)
++        if count and reference in self.used_refs:
++            # Start from the reference the previous duplicate would have tried next.
++            ref, rest = reference.split(self.get_separator(), 1)
++            m = RE_REF_ID.match(ref)
++            if m:
++                reference = '%s%d%s%s' % (m.group(1), int(m.group(2)) + count, self.get_separator(), rest)
++            else:
++                reference = '%s%d%s%s' % (ref, count + 1, self.get_separator(), rest)
++            if reference in self.used_refs:
++                reference = original_ref
+         while reference in self.used_refs:
+             ref, rest = reference.split(self.get_separator(), 1)
+             m = RE_REF_ID.match(ref)
+@@ -158,21 +171,22 @@ class FootnoteExtension(Extension):
+         self, root: etree.Element
+     ) -> tuple[etree.Element, etree.Element, bool] | None:
+         """ Return ElementTree Element that contains Footnote placeholder. """
+-        def finder(element):
+-            for child in element:
+-                if child.text:
+-                    if child.text.find(self.getConfig("PLACE_MARKER")) > -1:
+-                        return child, element, True
+-                if child.tail:
+-                    if child.tail.find(self.getConfig("PLACE_MARKER")) > -1:
+-                        return child, element, False
+-                child_res = finder(child)
+-                if child_res is not None:
+-                    return child_res
+-            return None
+-
+-        res = finder(root)
+-        return res
++        marker = self.getConfig("PLACE_MARKER")
++        stack = [(root, iter(root))]
++        while stack:
++            element, children = stack[-1]
++            child = next(children, None)
++            if child is None:
++                stack.pop()
++                continue
++            if child.text:
++                if child.text.find(marker) > -1:
++                    return child, element, True
++            if child.tail:
++                if child.tail.find(marker) > -1:
++                    return child, element, False
++            stack.append((child, iter(child)))
++        return None
+ 
+     def setFootnote(self, id: str, text: str) -> None:
+         """ Store a footnote for later retrieval. """
+@@ -180,9 +194,27 @@ class FootnoteExtension(Extension):
+ 
+     def addFootnoteRef(self, id: str) -> None:
+         """ Store a footnote reference id in order of appearance. """
+-        if id not in self.footnote_order:
++        index = self._footnote_order_index
++        if len(index) != len(self.footnote_order):
++            index.clear()
++            index.update((key, i) for i, key in enumerate(self.footnote_order))
++        if id not in index:
++            index[id] = len(self.footnote_order)
+             self.footnote_order.append(id)
+ 
++    def footnoteRefNumber(self, id: str) -> int:
++        """ Return the position (starting at 1) of footnote reference `id` in order of appearance. """
++        self.addFootnoteRef(id)
++        return self._footnote_order_index[id] + 1
++
++    def footnoteNumber(self, id: str) -> int:
++        """ Return the position (starting at 1) of footnote `id` in order of definition. """
++        size, index = self._footnote_index
++        if size != len(self.footnotes) or id not in index:
++            index = {key: i for i, key in enumerate(self.footnotes.keys())}
++            self._footnote_index = (len(self.footnotes), index)
++        return index[id] + 1
++
+     def get_separator(self) -> str:
+         """ Get the footnote separator. """
+         return self.getConfig("SEPARATOR")
+@@ -246,7 +278,11 @@ class FootnoteExtension(Extension):
+ class FootnoteBlockProcessor(BlockProcessor):
+     """ Find footnote definitions and store for later use. """
+ 
+-    RE = re.compile(r'^[ ]{0,3}\[\^([^\]]*)\]:[ ]*(.*)$', re.MULTILINE)
++    TAIL_TEST = 'lines'
++
++    # A footnote definition is the reference followed by a colon and at least one space
++    # (or the end of the line, with the content following on the next lines).
++    RE = re.compile(r'^[ ]{0,3}\[\^([^\]\n]*)\]:(?:[ ]+|(?=\n)|$)(.*)$', re.MULTILINE)
+ 
+     def __init__(self, footnotes: FootnoteExtension):
+         super().__init__(footnotes.parser)
+@@ -257,38 +293,48 @@ class FootnoteBlockProcessor(BlockProcessor):
+ 
+     def run(self, parent: etree.Element, blocks: list[str]) -> bool:
+         """ Find, set, and remove footnote definitions. """
++        miss = self.__dict__.setdefault('_miss', TailMiss())
++        if miss.known(blocks[0]):
++            return False
+         block = blocks.pop(0)
+ 
+         m = self.RE.search(block)
+         if m:
+-            id = m.group(1)
+-            fn_blocks = [m.group(2)]
+-
+-            # Handle rest of block
+-            therest = block[m.end():].lstrip('\n')
+-            m2 = self.RE.search(therest)
+-            if m2:
+-                # Another footnote exists in the rest of this block.
+-                # Any content before match is continuation of this footnote, which may be lazily indented.
+-                before = therest[:m2.start()].rstrip('\n')
+-                fn_blocks[0] = '\n'.join([fn_blocks[0], self.detab(before)]).lstrip('\n')
+-                # Add back to blocks everything from beginning of match forward for next iteration.
+-                blocks.insert(0, therest[m2.start():])
+-            else:
+-                # All remaining lines of block are continuation of this footnote, which may be lazily indented.
+-                fn_blocks[0] = '\n'.join([fn_blocks[0], self.detab(therest)]).strip('\n')
+-
+-                # Check for child elements in remaining blocks.
+-                fn_blocks.extend(self.detectTabbed(blocks))
++            before_match = block[:m.start()]
++            while True:
++                id = m.group(1)
++                fn_blocks = [m.group(2)]
++
++                # Handle rest of block
++                m2 = self.RE.search(block, m.end())
++                if m2:
++                    # Another footnote exists in the rest of this block.
++                    # Any content before match is continuation of this footnote, which may be lazily indented.
++                    before = block[m.end():m2.start()].lstrip('\n').rstrip('\n')
++                    fn_blocks[0] = '\n'.join([fn_blocks[0], self.detab(before)]).lstrip('\n')
++                    self.footnotes.setFootnote(id, "\n\n".join(fn_blocks).rstrip())
++                    if not before_match.strip() and self._tail_unclaimed(parent, block, m2.start()):
++                        # Handle the next footnote right away.
++                        m = m2
++                        continue
++                    # Add back to blocks everything from beginning of match forward for next iteration.
++                    blocks.insert(0, block[m2.start():])
++                else:
++                    # All remaining lines of block are continuation of this footnote, which may be lazily indented.
++                    therest = block[m.end():].lstrip('\n')
++                    fn_blocks[0] = '\n'.join([fn_blocks[0], self.detab(therest)]).strip('\n')
+ 
+-            footnote = "\n\n".join(fn_blocks)
+-            self.footnotes.setFootnote(id, footnote.rstrip())
++                    # Check for child elements in remaining blocks.
++                    fn_blocks.extend(self.detectTabbed(blocks))
++                    self.footnotes.setFootnote(id, "\n\n".join(fn_blocks).rstrip())
++                break
+ 
+-            if block[:m.start()].strip():
++            if before_match.strip():
+                 # Add any content before match back to blocks as separate block
+-                blocks.insert(0, block[:m.start()].rstrip('\n'))
++                blocks.insert(0, before_match.rstrip('\n'))
+             return True
+         # No match. Restore block.
++        miss.remember(block)
+         blocks.insert(0, block)
+         return False
+ 
+@@ -336,21 +382,41 @@ class FootnoteBlockProcessor(BlockProcessor):
+ class FootnoteInlineProcessor(InlineProcessor):
+     """ `InlineProcessor` for footnote markers in a document's body text. """
+ 
++    REPLACE_IN_ONE_PASS = True
++
+     def __init__(self, pattern: str, footnotes: FootnoteExtension):
+         super().__init__(pattern)
+         self.footnotes = footnotes
+ 
+     def handleMatch(self, m: re.Match[str], data: str) -> tuple[etree.Element | None, int | None, int | None]:
+-        id = m.group(1)
++        if m.re.groups:
++            id = m.group(1)
++            end = m.end(0)
++        else:
++            # The pattern only matches the opening `[^`. Find the closing bracket.
++            start = m.end(0)
++            cached = self.__dict__.get('_close_cache')
++            if cached is not None and cached[0] is data and cached[1] <= start and (
++                cached[2] == -1 or cached[2] >= start
++            ):
++                close = cached[2]
++            else:
++                close = data.find(']', start)
++                self._close_cache = (data, start, close)
++            if close == -1:
++                # No closing bracket left, so no footnote reference can follow.
++                return None, m.start(0), len(data)
++            id = data[start:close]
++            end = close + 1
+         if id in self.footnotes.footnotes.keys():
+             self.footnotes.addFootnoteRef(id)
+ 
+             if not self.footnotes.getConfig("USE_DEFINITION_ORDER"):
+                 # Order by reference
+-                footnote_num = self.footnotes.footnote_order.index(id) + 1
++                footnote_num = self.footnotes.footnoteRefNumber(id)
+             else:
+                 # Order by definition
+-                footnote_num = list(self.footnotes.footnotes.keys()).index(id) + 1
++                footnote_num = self.footnotes.footnoteNumber(id)
+ 
+             sup = etree.Element("sup")
+             a = etree.SubElement(sup, "a")
+@@ -358,7 +424,7 @@ class FootnoteInlineProcessor(InlineProcessor):
+             a.set('href', '#' + self.footnotes.makeFootnoteId(id))
+             a.set('class', 'footnote-ref')
+             a.text = self.footnotes.getConfig("SUPERSCRIPT_TEXT").format(footnote_num)
+-            return sup, m.start(0), m.end(0)
++            return sup, m.start(0), end
+         else:
+             return None, None, None
+ 
+@@ -459,13 +525,13 @@ class FootnoteReorderingProcessor(Treeprocessor):
+         parent.remove(old_list)
+         items = old_list.findall('li')
+ 
++        order = {}
++        for i, key in enumerate(self.footnotes.footnote_order):
++            order.setdefault(key, i)
++
+         def order_by_id(li) -> int:
+             id = li.attrib.get('id', '').split(self.footnotes.get_separator(), 1)[-1]
+-            return (
+-                self.footnotes.footnote_order.index(id)
+-                if id in self.footnotes.footnote_order
+-                else len(self.footnotes.footnotes)
+-            )
++            return order.get(id, len(self.footnotes.footnotes))
+ 
+         items = sorted(items, key=order_by_id)
+ 
+diff --git a/markdown/extensions/legacy_attrs.py b/markdown/extensions/legacy_attrs.py
+index 44aaf99..c754797 100644
+--- a/markdown/extensions/legacy_attrs.py
++++ b/markdown/extensions/legacy_attrs.py
+@@ -33,6 +33,7 @@ from __future__ import annotations
+ import re
+ from markdown.treeprocessors import Treeprocessor, isString
+ from markdown.extensions import Extension
++from markdown.extensions.attr_list import AttrListTreeprocessor
+ from typing import TYPE_CHECKING
+ 
+ if TYPE_CHECKING:  # pragma: no cover
+@@ -56,9 +57,36 @@ class LegacyAttrs(Treeprocessor):
+ 
+     def handleAttributes(self, el: etree.Element, txt: str) -> str:
+         """ Set attributes and return text without definitions. """
+-        def attributeCallback(match: re.Match[str]):
+-            el.set(match.group(1), match.group(2).replace('\n', ' '))
+-        return ATTR_RE.sub(attributeCallback, txt)
++        # This gives the same result as `ATTR_RE.sub` but runs in linear time.
++        if '{@' not in txt:
++            return txt
++        out = []
++        pos = 0
++        search = 0
++        close = -1
++        last_eq = -1
++        while True:
++            start = txt.find('{@', search)
++            if start == -1:
++                break
++            if close < start + 2:
++                close = txt.find('}', start + 2)
++                if close == -1:
++                    break
++                last_eq = txt.rfind('=', start + 2, close)
++            if last_eq < start + 2:
++                # No `=` between this `{@` and the closing brace.
++                search = start + 1
++                continue
++            name = txt[start + 2:last_eq]
++            value = txt[last_eq + 1:close]
++            name = AttrListTreeprocessor.NAME_RE.sub('_', name)
++            if name:
++                el.set(name, value.replace('\n', ' '))
++            out.append(txt[pos:start])
++            pos = search = close + 1
++        out.append(txt[pos:])
++        return ''.join(out)
+ 
+ 
+ class LegacyAttrExtension(Extension):
+diff --git a/markdown/extensions/md_in_html.py b/markdown/extensions/md_in_html.py
+index 1a4ec0e..0f5b407 100644
+--- a/markdown/extensions/md_in_html.py
++++ b/markdown/extensions/md_in_html.py
+@@ -67,6 +67,7 @@ class HTMLExtractorExtra(HTMLExtractor):
+     def reset(self):
+         """Reset this instance.  Loses all unprocessed data."""
+         self.mdstack: list[str] = []  # When markdown=1, stack contains a list of tags
++        self._mdstack_counts: dict[str, int] = {}  # Number of times each tag is in `mdstack`
+         self.treebuilder = etree.TreeBuilder()
+         self.mdstate: list[Literal['block', 'span', 'off', None]] = []
+         self.mdstarted: list[bool] = []
+@@ -80,6 +81,16 @@ class HTMLExtractorExtra(HTMLExtractor):
+             # Close the outermost parent. `handle_endtag` will close all unclosed children.
+             self.handle_endtag(self.mdstack[0])
+ 
++    def _in_mdstack(self, tag: str) -> bool:
++        """ Return `True` if `tag` is in `mdstack` (without scanning the whole stack). """
++        counts = self._mdstack_counts
++        if sum(counts.values()) != len(self.mdstack):  # pragma: no cover
++            # The stack was changed elsewhere.
++            counts.clear()
++            for item in self.mdstack:
++                counts[item] = counts.get(item, 0) + 1
++        return counts.get(tag, 0) > 0
++
+     def get_element(self) -> etree.Element:
+         """ Return element from `treebuilder` and reset `treebuilder` for later use. """
+         element = self.treebuilder.close()
+@@ -133,11 +144,12 @@ class HTMLExtractorExtra(HTMLExtractor):
+                 attrs.pop('markdown', None)
+                 super().handle_starttag(tag, attrs)
+             else:
+-                if 'p' in self.mdstack and tag in self.block_level_tags:
++                if self._in_mdstack('p') and tag in self.block_level_tags:
+                     # Close unclosed 'p' tag
+                     self.handle_endtag('p')
+                 self.mdstate.append(state)
+                 self.mdstack.append(tag)
++                self._mdstack_counts[tag] = self._mdstack_counts.get(tag, 0) + 1
+                 self.mdstarted.append(True)
+                 attrs['markdown'] = state
+                 self.treebuilder.start(tag, attrs)
+@@ -161,10 +173,11 @@ class HTMLExtractorExtra(HTMLExtractor):
+         if tag in self.block_level_tags:
+             if self.inraw:
+                 super().handle_endtag(tag)
+-            elif tag in self.mdstack:
++            elif self._in_mdstack(tag):
+                 # Close element and any unclosed children
+                 while self.mdstack:
+                     item = self.mdstack.pop()
++                    self._mdstack_counts[item] -= 1
+                     self.mdstate.pop()
+                     self.mdstarted.pop()
+                     self.treebuilder.end(item)
+@@ -321,9 +334,16 @@ class HtmlBlockPreprocessor(Preprocessor):
+ class MarkdownInHtmlProcessor(BlockProcessor):
+     """Process Markdown Inside HTML Blocks which have been stored in the `HtmlStash`."""
+ 
++    TAIL_TEST = 'head'
++
+     def test(self, parent: etree.Element, block: str) -> bool:
+-        # Always return True. `run` will return `False` it not a valid match.
+-        return True
++        # Only blocks starting with a placeholder for a stashed element are handled.
++        m = util.HTML_PLACEHOLDER_RE.match(block)
++        if m:
++            index = int(m.group(1))
++            stash = self.parser.md.htmlStash.rawHtmlBlocks
++            return index < len(stash) and isinstance(stash[index], etree.Element)
++        return False
+ 
+     def parse_element_content(self, element: etree.Element) -> None:
+         """
+@@ -389,14 +409,22 @@ class MarkdownInHtmlProcessor(BlockProcessor):
+                 child.tail += block[start:]
+ 
+         else:
+-            # Disable inline parsing for everything else
+-            if element.text is None:
+-                element.text = ''
+-            element.text = util.AtomicString(element.text)
+-            for child in list(element):
+-                self.parse_element_content(child)
+-                if child.tail:
+-                    child.tail = util.AtomicString(child.tail)
++            # Disable inline parsing for everything else. Walk the (possibly deeply nested)
++            # children without recursion.
++            stack = [element]
++            while stack:
++                el = stack.pop()
++                if el.text is None:
++                    el.text = ''
++                el.text = util.AtomicString(el.text)
++                for child in list(el):
++                    if child.attrib.get('markdown', 'off') in ('block', 'span'):
++                        self.parse_element_content(child)
++                    else:
++                        child.attrib.pop('markdown', None)
++                        stack.append(child)
++                    if child.tail:
++                        child.tail = util.AtomicString(child.tail)
+ 
+     def run(self, parent: etree.Element, blocks: list[str]) -> bool:
+         m = util.HTML_PLACEHOLDER_RE.match(blocks[0])
+diff --git a/markdown/extensions/smarty.py b/markdown/extensions/smarty.py
+index 6f5ca45..7ecd5c4 100644
+--- a/markdown/extensions/smarty.py
++++ b/markdown/extensions/smarty.py
+@@ -162,6 +162,11 @@ HTML_STRICT_RE = HTML_RE + r'(?!\>)'
+ 
+ 
+ class SubstituteTextPattern(HtmlInlineProcessor):
++    REPLACE_IN_ONE_PASS = True
++    """ All replacements are made in one pass (see `treeprocessors.InlineProcessor`). """
++    ONE_PASS_LOOKBEHIND = 1
++    """ The patterns look at most at one character before a match. """
++
+     def __init__(self, pattern: str, replace: Sequence[int | str | etree.Element], md: Markdown):
+         """ Replaces matches with some text. """
+         HtmlInlineProcessor.__init__(self, pattern)
+diff --git a/markdown/extensions/tables.py b/markdown/extensions/tables.py
+index c537a6b..2fdeb9c 100644
+--- a/markdown/extensions/tables.py
++++ b/markdown/extensions/tables.py
+@@ -25,6 +25,7 @@ from . import Extension
+ from ..blockprocessors import BlockProcessor
+ import xml.etree.ElementTree as etree
+ import re
++import bisect
+ from typing import TYPE_CHECKING, Any, Sequence
+ 
+ if TYPE_CHECKING:  # pragma: no cover
+@@ -38,6 +39,8 @@ PIPE_RIGHT = 2
+ class TableProcessor(BlockProcessor):
+     """ Process Tables. """
+ 
++    TAIL_TEST = 'head'
++
+     RE_CODE_PIPES = re.compile(r'(?:(\\\\)|(\\`+)|(`+)|(\\\|)|(\|))')
+     RE_END_BORDER = re.compile(r'(?<!\\)(?:\\\\)*\|$')
+ 
+@@ -48,6 +51,22 @@ class TableProcessor(BlockProcessor):
+ 
+         super().__init__(parser)
+ 
++    @staticmethod
++    def _has_end_border(row: str) -> bool:
++        """ Return `True` if `row` ends with an unescaped pipe. """
++        if not row.endswith('|'):
++            return False
++        end = len(row) - 1
++        start = end
++        while start > 0 and row[start - 1] == '\\':
++            start -= 1
++        return (end - start) % 2 == 0
++
++    def _is_separator(self, row: Sequence[str]) -> bool:
++        """ A separator row is made of dashes, optionally with colons for alignment. """
++        text = ''.join(row)
++        return set(text) <= set(':- ') and '-' in text
++
+     def test(self, parent: etree.Element, block: str) -> bool:
+         """
+         Ensure first two rows (column header and separator row) are valid table rows.
+@@ -55,13 +74,13 @@ class TableProcessor(BlockProcessor):
+         Keep border check and separator row do avoid repeating the work.
+         """
+         is_table = False
+-        rows = [row.strip(' ') for row in block.split('\n')]
+-        if len(rows) > 1:
+-            header0 = rows[0]
++        lines = block.split('\n', 2)
++        if len(lines) > 1:
++            header0 = lines[0].strip(' ')
+             self.border = PIPE_NONE
+             if header0.startswith('|'):
+                 self.border |= PIPE_LEFT
+-            if self.RE_END_BORDER.search(header0) is not None:
++            if self._has_end_border(header0):
+                 self.border |= PIPE_RIGHT
+             row = self._split_row(header0)
+             row0_len = len(row)
+@@ -69,16 +88,17 @@ class TableProcessor(BlockProcessor):
+ 
+             # Each row in a single column table needs at least one pipe.
+             if not is_table and row0_len == 1 and self.border:
+-                for index in range(1, len(rows)):
+-                    is_table = rows[index].startswith('|')
++                for line in block.split('\n')[1:]:
++                    line = line.strip(' ')
++                    is_table = line.startswith('|')
+                     if not is_table:
+-                        is_table = self.RE_END_BORDER.search(rows[index]) is not None
++                        is_table = self._has_end_border(line)
+                     if not is_table:
+                         break
+ 
+             if is_table:
+-                row = self._split_row(rows[1])
+-                is_table = (len(row) == row0_len) and set(''.join(row)) <= set('|:- ')
++                row = self._split_row(lines[1].strip(' '))
++                is_table = len(row) == row0_len and self._is_separator(row)
+                 if is_table:
+                     self.separator = row
+ 
+@@ -149,7 +169,8 @@ class TableProcessor(BlockProcessor):
+         if self.border:
+             if row.startswith('|'):
+                 row = row[1:]
+-            row = self.RE_END_BORDER.sub('', row)
++            if self._has_end_border(row):
++                row = row[:-1]
+         return self._split(row)
+ 
+     def _split(self, row: str) -> list[str]:
+@@ -185,36 +206,38 @@ class TableProcessor(BlockProcessor):
+         # Subtract the escape length *only* from the opening.
+         # Walk through tic list and see if tic has a close.
+         # Store the tic region (start of region, end of region).
++        positions: dict[int, list[int]] = {}
++        for i, size in enumerate(tics):
++            positions.setdefault(size, []).append(i)
+         pos = 0
+         tic_len = len(tics)
+         while pos < tic_len:
+-            try:
+-                tic_size = tics[pos] - tic_points[pos][2]
+-                if tic_size == 0:
+-                    raise ValueError
+-                index = tics[pos + 1:].index(tic_size) + 1
+-                tic_region.append((tic_points[pos][0], tic_points[pos + index][1]))
+-                pos += index + 1
+-            except ValueError:
+-                pos += 1
++            tic_size = tics[pos] - tic_points[pos][2]
++            candidates = positions.get(tic_size) if tic_size else None
++            if candidates:
++                i = bisect.bisect_right(candidates, pos)
++                if i < len(candidates):
++                    index = candidates[i]
++                    tic_region.append((tic_points[pos][0], tic_points[index][1]))
++                    pos = index + 1
++                    continue
++            pos += 1
+ 
+         # Resolve pipes.  Check if they are within a tic pair region.
+         # Walk through pipes comparing them to each region.
+         #     - If pipe position is less that a region, it isn't in a region
+         #     - If it is within a region, we don't want it, so throw it out
+         #     - If we didn't throw it out, it must be a table pipe
++        region_index = 0
++        region_count = len(tic_region)
+         for pipe in pipes:
+-            throw_out = False
+-            for region in tic_region:
+-                if pipe < region[0]:
+-                    # Pipe is not in a region
+-                    break
+-                elif region[0] <= pipe <= region[1]:
+-                    # Pipe is within a code region.  Throw it out.
+-                    throw_out = True
+-                    break
+-            if not throw_out:
+-                good_pipes.append(pipe)
++            # Skip regions which end before this pipe (pipes and regions are in order).
++            while region_index < region_count and tic_region[region_index][1] < pipe:
++                region_index += 1
++            if region_index < region_count and tic_region[region_index][0] <= pipe:
++                # Pipe is within a code region.  Throw it out.
++                continue
++            good_pipes.append(pipe)
+ 
+         # Split row according to table delimiters.
+         pos = 0
+diff --git a/markdown/extensions/toc.py b/markdown/extensions/toc.py
+index 0681254..b30124f 100644
+--- a/markdown/extensions/toc.py
++++ b/markdown/extensions/toc.py
+@@ -53,8 +53,12 @@ def slugify_unicode(value: str, separator: str) -> str:
+ IDCOUNT_RE = re.compile(r'^(.*)_([0-9]+)$')
+ 
+ 
+-def unique(id: str, ids: MutableSet[str]) -> str:
++def unique(id: str, ids: MutableSet[str], _last: dict[str, str] | None = None) -> str:
+     """ Ensure id is unique in set of ids. Append '_1', '_2'... if not """
++    original = id
++    if _last is not None and original in _last and _last[original] in ids:
++        # All ids tried before for the same value are still taken; continue from the last one.
++        id = _last[original]
+     while id in ids or not id:
+         m = IDCOUNT_RE.match(id)
+         if m:
+@@ -62,6 +66,8 @@ def unique(id: str, ids: MutableSet[str]) -> str:
+         else:
+             id = '%s_%d' % (id, 1)
+     ids.add(id)
++    if _last is not None:
++        _last[original] = id
+     return id
+ 
+ 
+@@ -102,14 +108,78 @@ def unescape(text: str) -> str:
+     return c.unescape(text)
+ 
+ 
++def _strip_comments(text: str) -> str:
++    """
++    Remove HTML comments in linear time.
++
++    The result is the same as repeatedly removing the text from the first `<!--` to the first `-->`
++    which follows it, until there is none (removing a comment can join text into a new comment).
++    """
++    out: list[str] = []
++
++    def tail() -> str:
++        chars = ''
++        i = len(out) - 1
++        while len(chars) < 3 and i >= 0:
++            chars = out[i] + chars
++            i -= 1
++        return chars[-3:]
++
++    def drop(count: int) -> None:
++        while count:
++            last = out.pop()
++            if len(last) > count:
++                out.append(last[:-count])
++                count = 0
++            else:
++                count -= len(last)
++
++    pos = 0
++    while True:
++        kept = tail()
++        joined = kept + text[pos:pos + 4]
++        j = joined.find('<!--')
++        if 0 <= j < len(kept):
++            # A comment starts in the text which has been kept.
++            k = len(kept) - j
++            window = kept[j:] + text[pos:pos + 2]
++            w = window.find('-->')
++            if 0 <= w < k:
++                end = pos + w + 3 - k
++            else:
++                end = text.find('-->', pos)
++                if end == -1:
++                    break
++                end += 3
++            drop(k)
++            pos = end
++            continue
++        start = text.find('<!--', pos)
++        if start == -1:
++            break
++        end = text.find('-->', start)
++        if end == -1:
++            break
++        if start > pos:
++            out.append(text[pos:start])
++        pos = end + 3
++    out.append(text[pos:])
++    return ''.join(out)
++
++
+ def strip_tags(text: str) -> str:
+     """ Strip HTML tags and return plain text. Note: HTML entities are unaffected. """
+     # A comment could contain a tag, so strip comments first
+-    while (start := text.find('<!--')) != -1 and (end := text.find('-->', start)) != -1:
+-        text = f'{text[:start]}{text[end + 3:]}'
++    if '<!--' in text:
++        text = _strip_comments(text)
+ 
+-    while (start := text.find('<')) != -1 and (end := text.find('>', start)) != -1:
+-        text = f'{text[:start]}{text[end + 1:]}'
++    out = []
++    pos = 0
++    while (start := text.find('<', pos)) != -1 and (end := text.find('>', start)) != -1:
++        out.append(text[pos:start])
++        pos = end + 1
++    out.append(text[pos:])
++    text = ''.join(out)
+ 
+     # Collapse whitespace
+     text = ' '.join(text.split())
+@@ -187,8 +257,9 @@ def nest_toc_tokens(toc_list):
+ 
+     ordered_list = []
+     if len(toc_list):
++        toc_list.reverse()
+         # Initialize everything by processing the first entry
+-        last = toc_list.pop(0)
++        last = toc_list.pop()
+         last['children'] = []
+         levels = [last['level']]
+         ordered_list.append(last)
+@@ -196,7 +267,7 @@ def nest_toc_tokens(toc_list):
+ 
+         # Walk the rest nesting the entries properly
+         while toc_list:
+-            t = toc_list.pop(0)
++            t = toc_list.pop()
+             current_level = t['level']
+             t['children'] = []
+ 
+@@ -257,7 +328,7 @@ class TocTreeprocessor(Treeprocessor):
+         self.permalink_class: str = config["permalink_class"]
+         self.permalink_title: str = config["permalink_title"]
+         self.permalink_leading: bool | None = parseBoolValue(config["permalink_leading"], False)
+-        self.header_rgx = re.compile("[Hh][123456]")
++        self.header_rgx = re.compile("[Hh][123456]$")
+         if isinstance(config["toc_depth"], str) and '-' in config["toc_depth"]:
+             self.toc_top, self.toc_bottom = [int(x) for x in config["toc_depth"].split('-')]
+         else:
+@@ -270,18 +341,27 @@ class TocTreeprocessor(Treeprocessor):
+         # We do not allow the marker inside a header as that
+         # would causes an endless loop of placing a new TOC
+         # inside previously generated TOC.
+-        for child in node:
+-            if not self.header_rgx.match(child.tag) and child.tag not in ['pre', 'code']:
+-                yield node, child
+-                yield from self.iterparent(child)
++        for parent, index, child in self._iterparent(node):
++            yield parent, child
++
++    def _iterparent(self, node: etree.Element) -> Iterator[tuple[etree.Element, int, etree.Element]]:
++        """ Like `iterparent` but also yield the index of the child. Does not recurse. """
++        stack = [(node, iter(enumerate(node)))]
++        while stack:
++            parent, children = stack[-1]
++            item = next(children, None)
++            if item is None:
++                stack.pop()
++                continue
++            index, child = item
++            if not (isinstance(child.tag, str) and self.header_rgx.match(child.tag)) and \
++                    child.tag not in ['pre', 'code']:
++                yield parent, index, child
++                stack.append((child, iter(enumerate(child))))
+ 
+     def replace_marker(self, root: etree.Element, elem: etree.Element) -> None:
+         """ Replace marker with elem. """
+-        for (p, c) in self.iterparent(root):
+-            text = ''.join(c.itertext()).strip()
+-            if not text:
+-                continue
+-
++        for (p, i, c) in self._iterparent(root):
+             # To keep the output from screwing up the
+             # validation by putting a `<div>` inside of a `<p>`
+             # we actually replace the `<p>` in its entirety.
+@@ -291,10 +371,7 @@ class TocTreeprocessor(Treeprocessor):
+             # the very first content, ignore children contents or tail content.
+             # `len(c) == 0` is here to ensure there is only text in the `<p>`.
+             if c.text and c.text.strip() == self.marker and len(c) == 0:
+-                for i in range(len(p)):
+-                    if p[i] == c:
+-                        p[i] = elem
+-                        break
++                p[i] = elem
+ 
+     def set_level(self, elem: etree.Element) -> None:
+         """ Adjust header level according to base level. """
+@@ -365,6 +442,7 @@ class TocTreeprocessor(Treeprocessor):
+     def run(self, doc: etree.Element) -> None:
+         # Get a list of id attributes
+         used_ids = set()
++        last_ids: dict[str, str] = {}
+         for el in doc.iter():
+             if "id" in el.attrib:
+                 used_ids.add(el.attrib["id"])
+@@ -378,7 +456,7 @@ class TocTreeprocessor(Treeprocessor):
+ 
+                 # Do not override pre-existing ids
+                 if "id" not in el.attrib:
+-                    el.attrib["id"] = unique(self.slugify(html.unescape(name), self.sep), used_ids)
++                    el.attrib["id"] = unique(self.slugify(html.unescape(name), self.sep), used_ids, last_ids)
+ 
+                 data_toc_label = ''
+                 if 'data-toc-label' in el.attrib:
+diff --git a/markdown/extensions/wikilinks.py b/markdown/extensions/wikilinks.py
+index 70d0ea5..f6c8905 100644
+--- a/markdown/extensions/wikilinks.py
++++ b/markdown/extensions/wikilinks.py
+@@ -68,6 +68,8 @@ class WikiLinkExtension(Extension):
+ class WikiLinksInlineProcessor(InlineProcessor):
+     """ Build link from `wikilink`. """
+ 
++    REPLACE_IN_ONE_PASS = True
++
+     def __init__(self, pattern: str, config: dict[str, Any]):
+         super().__init__(pattern)
+         self.config = config
+diff --git a/markdown/htmlparser.py b/markdown/htmlparser.py
+index fe067e7..f9c174d 100644
+--- a/markdown/htmlparser.py
++++ b/markdown/htmlparser.py
+@@ -359,7 +359,15 @@ class HTMLExtractor(htmlparser.HTMLParser):
+     def parse_comment(self, i, report=True):
+         rawdata = self.rawdata
+         assert rawdata.startswith('<!--', i), 'unexpected call to parse_comment()'
+-        match = commentclose.search(rawdata, i+4)
++        # Remember the last search so that many unclosed comments do not each scan to the end.
++        cached = self.__dict__.get('_commentclose_cache')
++        if cached is not None and cached[0] is rawdata and cached[1] <= i + 4 and (
++            cached[2] is None or cached[2].start() >= i + 4
++        ):
++            match = cached[2]
++        else:
++            match = commentclose.search(rawdata, i+4)
++            self._commentclose_cache = (rawdata, i + 4, match)
+         if not match:
+             self.handle_data('<')
+             return i + 1
+@@ -403,6 +411,18 @@ class HTMLExtractor(htmlparser.HTMLParser):
+         """Return full source of start tag: `<...>`."""
+         return self.__starttag_text
+ 
++    def check_for_whole_start_tag(self, i: int) -> int:
++        # A start tag needs a closing `>`. Avoid scanning the rest of the document
++        # for every `<` when there is no `>` left at all.
++        rawdata = self.rawdata
++        cached = self.__dict__.get('_last_gt_cache')
++        if cached is None or cached[0] is not rawdata:
++            cached = (rawdata, rawdata.rfind('>'))
++            self._last_gt_cache = cached
++        if cached[1] < i:
++            return -1
++        return super().check_for_whole_start_tag(i)
++
+     def parse_starttag(self, i: int) -> int:  # pragma: no cover
+         # Treat `</>` as normal data as it is not a real tag.
+         if self.rawdata[i:i + 3] == '</>':
+diff --git a/markdown/inlinepatterns.py b/markdown/inlinepatterns.py
+index 785585d..5f28d24 100644
+--- a/markdown/inlinepatterns.py
++++ b/markdown/inlinepatterns.py
+@@ -43,6 +43,7 @@ from __future__ import annotations
+ from . import util
+ from typing import TYPE_CHECKING, Any, Collection, NamedTuple, cast
+ from collections import deque
++import bisect
+ import re
+ import xml.etree.ElementTree as etree
+ from html import entities
+@@ -119,8 +120,8 @@ REFERENCE_RE = LINK_RE
+ IMAGE_REFERENCE_RE = IMAGE_LINK_RE
+ """ Match start of image reference (`![alt text][2]`). """
+ 
+-AUTOLINK_RE = r'<((?:[Ff]|[Hh][Tt])[Tt][Pp][Ss]?://[^<>]*)>'
+-""" Match an automatic link (`<http://www.example.com>`). """
++AUTOLINK_RE = r'<([A-Za-z][A-Za-z0-9+.\-]*://[^<>\s]*)>'
++""" Match an automatic link (`<http://www.example.com>`, or any other scheme followed by `://`). """
+ 
+ AUTOMAIL_RE = r'<([^<> !]+@[^@<> ]+)>'
+ """ Match an automatic email link (`<me@example.com>`). """
+@@ -154,6 +155,143 @@ def dequote(string: str) -> str:
+         return string
+ 
+ 
++_MISSING = object()
++
++
++class _TailCache:
++    """
++    Remember facts learned while scanning the text an inline processor works on.
++
++    Inline processors are applied from left to right and every replacement made by the tree processor
++    happens before the position currently being scanned. Facts are therefore keyed by their distance
++    from the *end* of the text: they stay valid as long as the tail of the text they were computed from
++    is unchanged. The cache is only an optimization; whenever the tail differs it is discarded.
++
++    Facts are valid for the keys in the inclusive range `[lo, hi]`.
++    """
++
++    __slots__ = ('text', 'lo', 'hi', 'facts')
++
++    def __init__(self) -> None:
++        self.clear()
++
++    def clear(self, data: str | None = None) -> None:
++        self.text: str | None = data
++        self.lo = 1
++        self.hi = 0
++        self.facts: dict[int, Any] = {}
++
++    def sync(self, data: str, key: int) -> None:
++        """ Make sure the cached facts are valid for `data`; `key` is the key about to be queried. """
++        old = self.text
++        if old is data:
++            return
++        c = min(key, self.hi)
++        if old is not None and c >= self.lo and data[len(data) - c:] == old[len(old) - c:]:
++            self.hi = c
++            self.text = data
++        else:
++            self.clear(data)
++
++    def get(self, key: int) -> Any:
++        if self.lo <= key <= self.hi:
++            return self.facts.get(key, _MISSING)
++        return _MISSING
++
++    def add(self, low: int, high: int, facts: dict[int, Any]) -> None:
++        """ Add facts learned by scanning the keys `low` to `high` (inclusive). """
++        if self.lo <= self.hi and low <= self.hi + 1 and high >= self.lo - 1:
++            self.facts.update(facts)
++            self.lo = min(self.lo, low)
++            self.hi = max(self.hi, high)
++        else:
++            self.facts = facts
++            self.lo = low
++            self.hi = high
++
++
++class _BracketMatcher:
++    """ Find the matching closing bracket of an opening bracket in linear amortized time. """
++
++    def __init__(self, opening: str, closing: str) -> None:
++        self.opening = opening
++        self.re = re.compile('[{}]'.format(re.escape(opening + closing)))
++        self.cache = _TailCache()
++
++    def match(self, data: str, start: int) -> int | None:
++        """
++        Return the index of the bracket closing the bracket at `data[start]`, or `None`.
++
++        Nested brackets are counted; the result is the first position where the count returns to zero.
++        """
++        n = len(data)
++        cache = self.cache
++        key = n - start
++        cache.sync(data, key)
++        result = cache.get(key)
++        if result is not _MISSING:
++            return None if result is None else n - result
++
++        opening = self.opening
++        stack: list[int] = []
++        facts: dict[int, int | None] = {}
++        end = None
++        for m in self.re.finditer(data, start):
++            i = m.start()
++            if data[i] == opening:
++                stack.append(i)
++            elif stack:
++                facts[n - stack.pop()] = n - i
++                if not stack:
++                    end = i
++                    break
++        if end is None:
++            for i in stack:
++                facts[n - i] = None
++            cache.add(1, key, facts)
++            return None
++        cache.add(n - end, key, facts)
++        return end
++
++
++class _NextMatch:
++    """ Find the next match of a regular expression at or after a position, remembering the result. """
++
++    def __init__(self, pattern: str) -> None:
++        self.re = re.compile(pattern)
++        self.text: str | None = None
++        self.from_key = -1
++        self.found: tuple[int, int] | None = None  # keys of start and end of the found match
++
++    def _valid(self, key: int) -> bool:
++        return key <= self.from_key and (self.found is None or self.found[0] <= key)
++
++    def search(self, data: str, pos: int) -> tuple[int, int] | None:
++        """ Return `(start, end)` of the first match starting at or after `pos`, or `None`. """
++        n = len(data)
++        key = n - pos
++        old = self.text
++        if old is not None and old is not data:
++            if self._valid(key) and len(old) >= key and data[pos:] == old[len(old) - key:]:
++                # Only the tail from `pos` is known to be the same.
++                self.text = data
++                self.from_key = key
++            else:
++                self.text = None
++        if self.text is data and self._valid(key):
++            if self.found is None:
++                return None
++            return n - self.found[0], n - self.found[1]
++        m = self.re.search(data, pos)
++        self.text = data
++        self.from_key = key
++        if m is None:
++            self.found = None
++            return None
++        self.found = (n - m.start(), n - m.end())
++        return m.start(), m.end()
++
++
+ class EmStrongItem(NamedTuple):
+     """Emphasis/strong pattern item."""
+     pattern: re.Pattern[str]
+@@ -316,6 +454,9 @@ class SimpleTextInlineProcessor(InlineProcessor):
+ class EscapeInlineProcessor(InlineProcessor):
+     """ Return an escaped character. """
+ 
++    REPLACE_IN_ONE_PASS = True
++    """ Matches do not depend on text before the search position (see `treeprocessors.InlineProcessor`). """
++
+     def handleMatch(self, m: re.Match[str], data: str) -> tuple[str | None, int, int]:
+         """
+         If the character matched by `group(1)` of a pattern is in [`ESCAPED_CHARS`][markdown.Markdown.ESCAPED_CHARS]
+@@ -399,6 +540,9 @@ class SubstituteTagPattern(SimpleTagPattern):  # pragma: no cover
+ 
+ class SubstituteTagInlineProcessor(SimpleTagInlineProcessor):
+     """ Return an element of type `tag` with no children. """
++
++    REPLACE_IN_ONE_PASS = True
++    """ Matches do not depend on text before the search position (see `treeprocessors.InlineProcessor`). """
+     def handleMatch(self, m: re.Match[str], data: str) -> tuple[etree.Element, int, int]:
+         """ Return empty [`Element`][xml.etree.ElementTree.Element] of type `tag`. """
+         return etree.Element(self.tag), m.start(0), m.end(0)
+@@ -409,12 +553,42 @@ class BacktickInlineProcessor(InlineProcessor):
+ 
+     def __init__(self, pattern: str):
+         InlineProcessor.__init__(self, pattern)
++        if pattern == BACKTICK_RE:
++            # Also match a backtick directly following escaped backslashes which were replaced in the
++            # same pass. This allows all replacements to be made in one pass (see `handleMatch`).
++            self.compiled_re = re.compile(BACKTICK_RE[:-1] + r'|(?<=\\)(`))', re.DOTALL | re.UNICODE)
++            self.REPLACE_IN_ONE_PASS = True
+         self.ESCAPED_BSLASH = '{}{}{}'.format(util.STX, ord('\\'), util.ETX)
+         self.tag = 'code'
+         """ The tag of the rendered element. """
+ 
++    RUN_RE = re.compile(r'`+')
++
++    def _closing_runs(self, text: str, start: int) -> dict[int, list[int]] | None:
++        """ Return remembered backtick runs after `start` (as negative distances from the end), if known. """
++        memo = self.__dict__.get('_runs_memo')
++        if memo is None:
++            return None
++        old, from_key, runs = memo
++        key = len(text) - start
++        if key > from_key:
++            return None
++        if old is not text:
++            if len(old) < key or text[start:] != old[len(old) - key:]:
++                self.__dict__['_runs_memo'] = None
++                return None
++            # Only the tail from `start` is known to be the same.
++            self.__dict__['_runs_memo'] = (text, key, runs)
++        return runs
++
+     def find_code_spans(self, start: int, text: str) -> tuple[int, int] | None:
+-        """Find code spans."""
++        """
++        Find code spans.
++
++        An opening run of `n` backticks is closed by the next run of exactly `n` backticks. If there is
++        none, the longest run of less than `n` backticks (the first such run if there are several) closes
++        the span and the surplus opening backticks become part of the code.
++        """
+ 
+         last = len(text)
+ 
+@@ -428,33 +602,38 @@ class BacktickInlineProcessor(InlineProcessor):
+             # This is not ever expected to happen.
+             return None
+ 
+-        longest_span = 0
+-        end = 0
+-
+-        # Find an ending span of backticks that matches our opening
+-        i = start
+-        while i < last:
+-            span_length = 0
+-            while i < last and text[i] == '`':
+-                span_length += 1
+-                i += 1
+-            if not span_length:
+-                i += 1
+-                continue
+-
+-            # Did we find the end?
+-            if max_ticks == span_length:
+-                return start, i - span_length
+-
+-            # Track the longest span of backticks we find as a fallback.
+-            if span_length > longest_span:
+-                longest_span = span_length
+-                end = i
++        runs = self._closing_runs(text, start)
++        if runs is None:
++            # Find an ending span of backticks that matches our opening
++            found: dict[int, list[int]] = {}
++            for m in self.RUN_RE.finditer(text, start):
++                span_length = m.end() - m.start()
++                if span_length == max_ticks:
++                    return start, m.start()
++                found.setdefault(span_length, []).append(m.start() - last)
++            runs = found
++            self.__dict__['_runs_memo'] = (text, last - start, runs)
++
++        offset = start - last
++
++        def first_run(length: int) -> int | None:
++            positions = runs.get(length)
++            if positions:
++                i = bisect.bisect_left(positions, offset)
++                if i < len(positions):
++                    return positions[i] + last
++            return None
++
++        pos = first_run(max_ticks)
++        if pos is not None:
++            return start, pos
+ 
+         # Since we didn't find an exact matching start and end,
+-        # adjust start to match the largest end we could calculate.
+-        if longest_span:
+-            return start - (max_ticks - longest_span), end - longest_span
++        # use the longest shorter run as the end and adjust start to match.
++        for length in range(max_ticks - 1, 0, -1):
++            pos = first_run(length)
++            if pos is not None:
++                return start - (max_ticks - length), pos
+ 
+         # We could not find a suitable pairing
+         return None
+@@ -469,8 +648,16 @@ class BacktickInlineProcessor(InlineProcessor):
+ 
+         """
+         if m.group(1):
++            self._escape_end = (data, m.end(0))
+             return m.group(1).replace('\\\\', self.ESCAPED_BSLASH), m.start(0), m.end(0)
+ 
++        if m.re.groups > 1 and m.group(2):
++            # A backtick after a backslash only starts a code span if the backslashes were escaped
++            # backslashes replaced in the same pass (if the text was rebuilt, it would follow a placeholder).
++            escape_end = self.__dict__.get('_escape_end')
++            if escape_end is None or escape_end[0] is not data or escape_end[1] != m.start(0):
++                return None, None, None
++
+         begin = m.start(0)
+         result = self.find_code_spans(begin, data)
+         if result is not None:
+@@ -478,7 +665,9 @@ class BacktickInlineProcessor(InlineProcessor):
+             el = etree.Element(self.tag)
+             el.text = util.AtomicString(util.code_escape(data[start:end].strip()))
+             return el, begin, result[1] + (start - begin)
+-        return None, None, None
++        # The whole run of backticks is literal text. Skip all of it.
++        run = self.RUN_RE.match(data, begin)
++        return None, begin, run.end() if run else begin + 1
+ 
+ 
+ class DoubleTagPattern(SimpleTagPattern):  # pragma: no cover
+@@ -525,6 +714,9 @@ class DoubleTagInlineProcessor(SimpleTagInlineProcessor):
+ 
+ class HtmlInlineProcessor(InlineProcessor):
+     """ Store raw inline html and return a placeholder. """
++
++    REPLACE_IN_ONE_PASS = True
++    """ Matches do not depend on text before the search position (see `treeprocessors.InlineProcessor`). """
+     def handleMatch(self, m: re.Match[str], data: str) -> tuple[str, int, int]:
+         """ Store the text of `group(1)` of a pattern and return a placeholder string. """
+         rawhtml = self.backslash_unescape(self.unescape(m.group(1)))
+@@ -612,6 +804,27 @@ class Delimiter:
+                 flags=re.UNICODE
+             )
+ 
++        # The same patterns for a delimiter which directly follows a placeholder: the lookbehinds
++        # all succeed as the placeholder ends with a character which is neither space, word nor token.
++        if self.smart:
++            self.boundary_after_placeholder = re.compile(
++                fr'''(?x)
++                (?P<ambiguous>{etoken}{{1,}}{xend}(?![\s{etoken}])(?!$))|
++                (?P<end>{etoken}{{1,}}{xend})|
++                (?P<start>{etoken}{{1,}}(?![\s{etoken}])(?!$))
++                ''',
++                flags=re.UNICODE
++            )
++        else:
++            self.boundary_after_placeholder = re.compile(
++                fr'''(?x)
++                (?P<ambiguous>{etoken}{{1,}}(?![\s{etoken}])(?!$))|
++                (?P<end>{etoken}{{1,}})|
++                (?P<start>{etoken}{{1,}}(?![\s{etoken}])(?!$))
++                ''',
++                flags=re.UNICODE
++            )
++
+         self.bad = re.compile(fr'{etoken}+')
+ 
+         return fr'{etoken}'
+@@ -626,6 +839,13 @@ class Delimiter:
+ class DelimiterProcessor(InlineProcessor):
+     """Processor for handling complex nested patterns such as strong and em matches."""
+ 
++    REPLACE_IN_ONE_PASS = True
++    """
++    All replacements can be made in one pass (see `treeprocessors.InlineProcessor`). When the text is
++    not rebuilt after each replacement, the processor itself accounts for the placeholder which would
++    precede a delimiter directly following a replaced region.
++    """
++
+     SPACE = re.compile(r'\s')
+ 
+     def __init__(
+@@ -797,12 +1017,52 @@ class DelimiterProcessor(InlineProcessor):
+         else:
+             self.reset()
+ 
++    def _continues(self, data: str) -> bool:
++        """ Return `True` if `data` is the text the pending results were found in (possibly with replacements). """
++        analysis = self.__dict__.get('_analysis_data')
++        if analysis is None:
++            return False
++        if analysis is data:
++            return True
++        # Replacements are only made before the pending regions, so the rest of the text is unchanged.
++        size = len(analysis) - self.regions[self.cache_index][0]
++        return len(data) >= size and data.endswith(analysis[len(analysis) - size:])
++
++    def _get_state(self) -> tuple:
++        return (
++            self.regions, self.stack, self.cache_index, self.cache_pos,
++            {k: d.stack for k, d in self.delimiters.items()},
++            self.__dict__.get('_analysis_data'), self.__dict__.get('_last_replaced')
++        )
++
++    def _set_state(self, state: tuple | None) -> None:
++        if state is None:
++            self.regions, self.stack, self.cache_index, self.cache_pos = [], [], 0, 0
++            for d in self.delimiters.values():
++                d.stack = deque()
++            self._analysis_data = None
++            self._last_replaced = None
++            return
++        self.regions, self.stack, self.cache_index, self.cache_pos, stacks, analysis, last = state
++        for k, d in self.delimiters.items():
++            d.stack = stacks.get(k, deque())
++        self._analysis_data = analysis
++        self._last_replaced = last
++
+     def get_cached_result(self, pos: int, data: str) -> tuple[etree.Element, int, int]:
+         """Get a cached result."""
+ 
+         # Process the next region(s) in the cache
+         regions = self.regions
+-        offset = pos - self.cache_pos if pos != self.cache_pos else pos - regions[self.cache_index][0]
++        analysis = self.__dict__.get('_analysis_data')
++        if data is analysis:
++            # The text has not changed since the regions were found.
++            offset = 0
++        elif analysis is not None:
++            # Text before the pending regions was replaced; everything after moved by the same amount.
++            offset = len(data) - len(analysis)
++        else:  # pragma: no cover
++            offset = pos - self.cache_pos if pos != self.cache_pos else pos - regions[self.cache_index][0]
+         start, end = regions[self.cache_index][0], regions[self.cache_index][3]
+         el, count = self._build_element(data, self.cache_index, offset)
+         self.increment_next_position(start, count)
+@@ -811,8 +1071,11 @@ class DelimiterProcessor(InlineProcessor):
+     def get_match(self, data: str, start: int) -> re.Match[str] | None:
+         """Get match."""
+ 
++        last = self.__dict__.get('_last_replaced')
++        # Directly after a region replaced in the same pass the text would contain a placeholder.
++        after_placeholder = last is not None and last[0] is data and last[1] == start
+         for d in self.delimiters.values():
+-            m = d.boundary.match(data, start)
++            m = (d.boundary_after_placeholder if after_placeholder else d.boundary).match(data, start)
+             if m is not None:
+                 return m
+         return None
+@@ -849,9 +1112,26 @@ class DelimiterProcessor(InlineProcessor):
+     ) -> tuple[etree.Element | None, int | None, int | None]:
+         """Parse delimiter pattern."""
+ 
++        # The processor may be called for another text (for example the tail of an element it returned)
++        # while results for a text are pending. Keep the state of each text apart.
++        analysis = self.__dict__.get('_analysis_data')
++        saved = self.__dict__.setdefault('_saved_states', {})
++        if analysis is not data:
++            restore = saved.pop(id(data), None)
++            if self.regions and not self._continues(data):
++                if len(saved) > 1000:  # pragma: no cover
++                    saved.clear()
++                saved[id(analysis)] = (analysis, self._get_state())
++                self._set_state(None)
++            if restore is not None and restore[0] is data and not self.regions:
++                self._set_state(restore[1])
++
+         # Do we have entries we haven't returned yet?
+         if self.regions:
+-            return self.get_cached_result(m.start(0), data)
++            result = self.get_cached_result(m.start(0), data)
++            self._last_replaced = (data, result[2])
++            return result
++        self._analysis_data = data
+ 
+         # If token is not an opening, quit
+         m2 = self.get_match(data, m.start(0))
+@@ -1001,6 +1281,7 @@ class DelimiterProcessor(InlineProcessor):
+             start, end = self.regions[0][0], self.regions[0][3]
+             el, count = self._build_element(data)
+             self.increment_next_position(start, count)
++            self._last_replaced = (data, end)
+             return el, start, end
+ 
+         # We failed to pair any valid start/end delimiters, avoid the parsed range next pass.
+@@ -1012,6 +1293,9 @@ class DelimiterProcessor(InlineProcessor):
+ 
+ class LinkInlineProcessor(InlineProcessor):
+     """ Return a link element from the given match. """
++
++    REPLACE_IN_ONE_PASS = True
++    """ Matches do not depend on text before the search position (see `treeprocessors.InlineProcessor`). """
+     RE_LINK = re.compile(r'''\(\s*(?:(<[^<>]*>)\s*(?:('[^']*'|"[^"]*")\s*)?\))?''', re.DOTALL | re.UNICODE)
+     RE_TITLE_CLEAN = re.compile(r'\s')
+ 
+@@ -1036,6 +1320,21 @@ class LinkInlineProcessor(InlineProcessor):
+ 
+         return el, m.start(0), index
+ 
++    def _matchers(self) -> dict[str, Any]:
++        """ Return the helpers used to scan link text and destinations (created on first use). """
++        matchers = self.__dict__.get('_link_matchers')
++        if matchers is None:
++            matchers = {
++                'text': _BracketMatcher('[', ']'),
++                'paren': _BracketMatcher('(', ')'),
++                '"': _NextMatch(r'"'),
++                "'": _NextMatch(r"'"),
++                '")': _NextMatch(r'"[ ]*\)'),
++                "')": _NextMatch(r"'[ ]*\)"),
++            }
++            self.__dict__['_link_matchers'] = matchers
++        return matchers
++
+     def getLink(self, data: str, index: int) -> tuple[str, str | None, int, bool]:
+         """Parse data between `()` of `[Text]()` allowing recursive `()`. """
+ 
+@@ -1052,98 +1351,51 @@ class LinkInlineProcessor(InlineProcessor):
+             index = m.end(0)
+             handled = True
+         elif m:
+-            # Track bracket nesting and index in string
+-            bracket_count = 1
+-            backtrack_count = 1
++            matchers = self._matchers()
+             start_index = m.end()
+-            index = start_index
+-            last_bracket = -1
+-
+-            # Primary (first found) quote tracking.
+-            quote: str | None = None
+-            start_quote = -1
+-            exit_quote = -1
+-            ignore_matches = False
+-
+-            # Secondary (second found) quote tracking.
+-            alt_quote = None
+-            start_alt_quote = -1
+-            exit_alt_quote = -1
+-
+-            # Track last character
+-            last = ''
+-
+-            for pos in range(index, len(data)):
+-                c = data[pos]
+-                if c == '(':
+-                    # Count nested (
+-                    # Don't increment the bracket count if we are sure we're in a title.
+-                    if not ignore_matches:
+-                        bracket_count += 1
+-                    elif backtrack_count > 0:
+-                        backtrack_count -= 1
+-                elif c == ')':
+-                    # Match nested ) to (
+-                    # Don't decrement if we are sure we are in a title that is unclosed.
+-                    if ((exit_quote != -1 and quote == last) or (exit_alt_quote != -1 and alt_quote == last)):
+-                        bracket_count = 0
+-                    elif not ignore_matches:
+-                        bracket_count -= 1
+-                    elif backtrack_count > 0:
+-                        backtrack_count -= 1
+-                        # We've found our backup end location if the title doesn't resolve.
+-                        if backtrack_count == 0:
+-                            last_bracket = index + 1
+-
+-                elif c in ("'", '"'):
+-                    # Quote has started
+-                    if not quote:
+-                        # We'll assume we are now in a title.
+-                        # Brackets are quoted, so no need to match them (except for the final one).
+-                        ignore_matches = True
+-                        backtrack_count = bracket_count
+-                        bracket_count = 1
+-                        start_quote = index + 1
+-                        quote = c
+-                    # Secondary quote (in case the first doesn't resolve): [text](link'"title")
+-                    elif c != quote and not alt_quote:
+-                        start_alt_quote = index + 1
+-                        alt_quote = c
+-                    # Update primary quote match
+-                    elif c == quote:
+-                        exit_quote = index + 1
+-                    # Update secondary quote match
+-                    elif alt_quote and c == alt_quote:
+-                        exit_alt_quote = index + 1
+-
+-                index += 1
+-
+-                # Link is closed, so let's break out of the loop
+-                if bracket_count == 0:
+-                    # Get the title if we closed a title string right before link closed
+-                    if exit_quote >= 0 and quote == last:
+-                        href = data[start_index:start_quote - 1]
+-                        title = ''.join(data[start_quote:exit_quote - 1])
+-                    elif exit_alt_quote >= 0 and alt_quote == last:
+-                        href = data[start_index:start_alt_quote - 1]
+-                        title = ''.join(data[start_alt_quote:exit_alt_quote - 1])
+-                    else:
+-                        href = data[start_index:index - 1]
+-                    break
+-
+-                if c != ' ':
+-                    last = c
+-
+-            # We have a scenario: `[test](link"notitle)`
+-            # When we enter a string, we stop tracking bracket resolution in the main counter,
+-            # but we do keep a backup counter up until we discover where we might resolve all brackets
+-            # if the title string fails to resolve.
+-            if bracket_count != 0 and backtrack_count == 0:
+-                href = data[start_index:last_bracket - 1]
+-                index = last_bracket
+-                bracket_count = 0
+ 
+-            handled = bracket_count == 0
++            # The closing parenthesis when quotes are not taken into account (nested parentheses are counted).
++            close = matchers['paren'].match(data, index)
++
++            # The first quote which may start a title.
++            quote_pos = -1
++            for q in ('"', "'"):
++                found = matchers[q].search(data, start_index)
++                if found is not None and (quote_pos == -1 or found[0] < quote_pos):
++                    quote_pos = found[0]
++
++            if close is not None and (quote_pos == -1 or close < quote_pos):
++                # No title: `[text](link)`
++                href = data[start_index:close]
++                index = close + 1
++                handled = True
++            elif quote_pos != -1:
++                # A title has (possibly) started. The link ends at the first `)` which (ignoring spaces)
++                # directly follows a closing quote of the same kind as the opening quote. If the other
++                # kind of quote is used before that, a title delimited by it is accepted as well:
++                # `[text](link'"title")`.
++                quote = data[quote_pos]
++                alt = '"' if quote == "'" else "'"
++                end = None
++                primary = matchers[quote + ')'].search(data, quote_pos + 1)
++                if primary is not None:
++                    end = (primary[1] - 1, quote_pos, primary[0])
++                alt_pos = matchers[alt].search(data, quote_pos + 1)
++                if alt_pos is not None:
++                    secondary = matchers[alt + ')'].search(data, alt_pos[0] + 1)
++                    if secondary is not None and (end is None or secondary[1] - 1 < end[0]):
++                        end = (secondary[1] - 1, alt_pos[0], secondary[0])
++                if end is not None:
++                    paren, title_start, title_end = end
++                    href = data[start_index:title_start]
++                    title = data[title_start + 1:title_end]
++                    index = paren + 1
++                    handled = True
++                elif close is not None:
++                    # The title is never closed: `[test](link"notitle)`.
++                    href = data[start_index:close]
++                    index = close + 1
++                    handled = True
+ 
+         if title is not None:
+             title = self.RE_TITLE_CLEAN.sub(' ', dequote(self.unescape(title.strip())))
+@@ -1157,6 +1409,16 @@ class LinkInlineProcessor(InlineProcessor):
+         resolving nested square brackets.
+ 
+         """
++        close = self._matchers()['text'].match(data, index - 1) if index > 0 and data[index - 1] == '[' else None
++        if close is None:
++            if index > 0 and data[index - 1] == '[':
++                # Unclosed. The text is not used (and copying it would make many unclosed brackets slow).
++                return '', len(data), False
++            return self._getText(data, index)
++        return data[index:close], close + 1, True
++
++    def _getText(self, data: str, index: int) -> tuple[str, int, bool]:
++        """ Scan for the closing bracket when `index` does not directly follow an opening bracket. """
+         bracket_count = 1
+         text = []
+         for pos in range(index, len(data)):
+@@ -1171,10 +1433,12 @@ class LinkInlineProcessor(InlineProcessor):
+             text.append(c)
+         return ''.join(text), index, bracket_count == 0
+ 
+-
+ class ImageInlineProcessor(LinkInlineProcessor):
+     """ Return a `img` element from the given match. """
+ 
++    REPLACE_IN_ONE_PASS = True
++    """ Matches do not depend on text before the search position (see `treeprocessors.InlineProcessor`). """
++
+     def handleMatch(self, m: re.Match[str], data: str) -> tuple[etree.Element | None, int | None, int | None]:
+         """ Return an `img` [`Element`][xml.etree.ElementTree.Element] or `(None, None, None)`. """
+         text, index, handled = self.getText(data, m.end(0))
+@@ -1198,6 +1462,9 @@ class ImageInlineProcessor(LinkInlineProcessor):
+ 
+ class ReferenceInlineProcessor(LinkInlineProcessor):
+     """ Match to a stored reference and return link element. """
++
++    REPLACE_IN_ONE_PASS = True
++    """ Matches do not depend on text before the search position (see `treeprocessors.InlineProcessor`). """
+     NEWLINE_CLEANUP_RE = re.compile(r'\s+', re.MULTILINE)
+ 
+     RE_LINK = re.compile(r'\s?\[([^\]]*)\]', re.DOTALL | re.UNICODE)
+@@ -1254,6 +1521,9 @@ class ReferenceInlineProcessor(LinkInlineProcessor):
+ 
+ class ShortReferenceInlineProcessor(ReferenceInlineProcessor):
+     """Short form of reference: `[google]`. """
++
++    REPLACE_IN_ONE_PASS = True
++    """ Matches do not depend on text before the search position (see `treeprocessors.InlineProcessor`). """
+     def evalId(self, data: str, index: int, text: str) -> tuple[str, int, bool]:
+         """Evaluate the id of `[ref]`.  """
+ 
+@@ -1262,6 +1532,9 @@ class ShortReferenceInlineProcessor(ReferenceInlineProcessor):
+ 
+ class ImageReferenceInlineProcessor(ReferenceInlineProcessor):
+     """ Match to a stored reference and return `img` element. """
++
++    REPLACE_IN_ONE_PASS = True
++    """ Matches do not depend on text before the search position (see `treeprocessors.InlineProcessor`). """
+     def makeTag(self, href: str, title: str, text: str) -> etree.Element:
+         """ Return an `img` [`Element`][xml.etree.ElementTree.Element]. """
+         el = etree.Element("img")
+@@ -1274,6 +1547,9 @@ class ImageReferenceInlineProcessor(ReferenceInlineProcessor):
+ 
+ class ShortImageReferenceInlineProcessor(ImageReferenceInlineProcessor):
+     """ Short form of image reference: `![ref]`. """
++
++    REPLACE_IN_ONE_PASS = True
++    """ Matches do not depend on text before the search position (see `treeprocessors.InlineProcessor`). """
+     def evalId(self, data: str, index: int, text: str) -> tuple[str, int, bool]:
+         """Evaluate the id of `[ref]`.  """
+ 
+@@ -1282,6 +1558,9 @@ class ShortImageReferenceInlineProcessor(ImageReferenceInlineProcessor):
+ 
+ class AutolinkInlineProcessor(InlineProcessor):
+     """ Return a link Element given an auto-link (`<http://example/com>`). """
++
++    REPLACE_IN_ONE_PASS = True
++    """ Matches do not depend on text before the search position (see `treeprocessors.InlineProcessor`). """
+     def handleMatch(self, m: re.Match[str], data: str) -> tuple[etree.Element, int, int]:
+         """ Return an `a` [`Element`][xml.etree.ElementTree.Element] of `group(1)`. """
+         el = etree.Element("a")
+@@ -1294,6 +1573,9 @@ class AutomailInlineProcessor(InlineProcessor):
+     """
+     Return a `mailto` link Element given an auto-mail link (`<foo@example.com>`).
+     """
++
++    REPLACE_IN_ONE_PASS = True
++    """ Matches do not depend on text before the search position (see `treeprocessors.InlineProcessor`). """
+     def handleMatch(self, m: re.Match[str], data: str) -> tuple[etree.Element, int, int]:
+         """ Return an [`Element`][xml.etree.ElementTree.Element] containing a `mailto` link  of `group(1)`. """
+         el = etree.Element('a')
+diff --git a/markdown/postprocessors.py b/markdown/postprocessors.py
+index d4b0e1f..6745868 100644
+--- a/markdown/postprocessors.py
++++ b/markdown/postprocessors.py
+@@ -72,25 +72,38 @@ class RawHtmlPostprocessor(Postprocessor):
+ 
+     def run(self, text: str) -> str:
+         """ Iterate over html stash and restore html. """
+-        def substitute_match(m: re.Match[str]) -> str:
++        if not self.md.htmlStash.html_counter:
++            return text
++
++        base_placeholder = util.HTML_PLACEHOLDER % r'([0-9]+)'
++        pattern = re.compile(f'<p>{ base_placeholder }</p>|{ base_placeholder }')
++
++        # Placeholders are replaced with their stashed HTML, which may itself contain placeholders.
++        # An explicit stack is used rather than recursion, so deeply nested HTML does not fail.
++        out: list[str] = []
++        stack: list[tuple[str, int]] = [(text, 0)]
++        while stack:
++            source, pos = stack.pop()
++            m = pattern.search(source, pos)
++            if m is None:
++                out.append(source[pos:])
++                continue
++            out.append(source[pos:m.start()])
++            stack.append((source, m.end()))
+             if key := m.group(1):
+                 wrapped = True
+             else:
+                 key = m.group(2)
+                 wrapped = False
+             if (key := int(key)) >= self.md.htmlStash.html_counter:
+-                return m.group(0)
++                out.append(m.group(0))
++                continue
+             html = self.stash_to_string(self.md.htmlStash.rawHtmlBlocks[key])
+             if not wrapped or self.isblocklevel(html):
+-                return pattern.sub(substitute_match, html)
+-            return pattern.sub(substitute_match, f"<p>{html}</p>")
+-
+-        if self.md.htmlStash.html_counter:
+-            base_placeholder = util.HTML_PLACEHOLDER % r'([0-9]+)'
+-            pattern = re.compile(f'<p>{ base_placeholder }</p>|{ base_placeholder }')
+-            return pattern.sub(substitute_match, text)
+-        else:
+-            return text
++                stack.append((html, 0))
++            else:
++                stack.append((f"<p>{html}</p>", 0))
++        return ''.join(out)
+ 
+     def isblocklevel(self, html: str) -> bool:
+         """ Check is block of HTML is block-level. """
+diff --git a/markdown/serializers.py b/markdown/serializers.py
+index 255092b..bbb8242 100644
+--- a/markdown/serializers.py
++++ b/markdown/serializers.py
+@@ -55,6 +55,14 @@ __all__ = ['to_html_string', 'to_xhtml_string']
+ 
+ RE_AMP = re.compile(r'&(?!(?:\#[0-9]+|\#x[0-9a-f]+|[0-9a-z]+);)', re.I)
+ 
++# Characters which can not be part of an attribute name.
++RE_ATTR_NAME_INVALID = re.compile(r'[\s"\'<>/=`\x00-\x1f\x7f]')
++
++
++def _escape_attrib_name(name: str) -> str:
++    # An attribute name can not contain characters which would end it or the tag.
++    return RE_ATTR_NAME_INVALID.sub('_', name)
++
+ 
+ def _raise_serialization_error(text: str) -> NoReturn:  # pragma: no cover
+     raise TypeError(
+@@ -159,10 +167,18 @@ def _serialize_html(write: Callable[[str], None], elem: Element, format: Literal
+                     if isinstance(k, QName):
+                         # Assume a text only `QName`
+                         k = k.text
+-                    if isinstance(v, QName):
++                    k = _escape_attrib_name(k)
++                    if not k:
++                        continue
++                    if v is None:
++                        # An attribute without a value (`<input disabled>`).
++                        v = k
++                    elif isinstance(v, QName):
+                         # Assume a text only `QName`
+                         v = v.text
+                     else:
++                        if not isinstance(v, str):
++                            v = str(v)
+                         v = _escape_attrib_html(v)
+                     if k == v and format == 'html':
+                         # handle boolean attributes
+diff --git a/markdown/treeprocessors.py b/markdown/treeprocessors.py
+index 7ab61e8..a7a980e 100644
+--- a/markdown/treeprocessors.py
++++ b/markdown/treeprocessors.py
+@@ -28,6 +28,7 @@ from __future__ import annotations
+ 
+ import re
+ import xml.etree.ElementTree as etree
++from collections import deque
+ from typing import TYPE_CHECKING, Any
+ from . import util
+ from . import inlinepatterns
+@@ -133,14 +134,110 @@ class InlineProcessor(Treeprocessor):
+             startIndex = 0
+             count = len(self.inlinePatterns)
+             while patternIndex < count:
+-                data, matched, startIndex = self.__applyPattern(
+-                    self.inlinePatterns[patternIndex], data, patternIndex, startIndex
+-                )
++                pattern = self.inlinePatterns[patternIndex]
++                one_pass = type(pattern).__dict__.get('REPLACE_IN_ONE_PASS', False)
++                if pattern.__dict__.get('REPLACE_IN_ONE_PASS', one_pass):
++                    data = self.__applyPatternInOnePass(pattern, data, patternIndex, startIndex)
++                    matched = False
++                else:
++                    data, matched, startIndex = self.__applyPattern(
++                        pattern, data, patternIndex, startIndex
++                    )
+                 if not matched:
+                     patternIndex += 1
++                    startIndex = 0
+         return data
+ 
+-    def __processElementText(self, node: etree.Element, subnode: etree.Element, isText: bool = True) -> None:
++    def __processNode(self, node: etree.Element | str, patternIndex: int) -> None:
++        """ Apply the remaining inline patterns to the text of a node returned by a pattern. """
++        if not isinstance(node, str):
++            if not isinstance(node.text, util.AtomicString):
++                # We need to process current node too
++                for child in [node] + list(node):
++                    if not isString(node):
++                        if child.text:
++                            self.ancestors.append(child.tag.lower())
++                            child.text = self.__handleInline(
++                                child.text, patternIndex + 1
++                            )
++                            self.ancestors.pop()
++                        if child.tail:
++                            child.tail = self.__handleInline(
++                                child.tail, patternIndex
++                            )
++
++    def __applyPatternInOnePass(
++        self,
++        pattern: inlinepatterns.InlineProcessor,
++        data: str,
++        patternIndex: int,
++        startIndex: int = 0
++    ) -> str:
++        """
++        Apply a pattern to all of `data` and return the text with placeholders.
++
++        This gives the same result as applying the pattern repeatedly with `__applyPattern`, but the
++        text is only rebuilt once. It is only used for patterns (which set `REPLACE_IN_ONE_PASS`) whose
++        matching does not depend on the text before the position where the search continues.
++        """
++        for exclude in pattern.ANCESTOR_EXCLUDES:
++            if exclude.lower() in self.ancestors:
++                return data
++
++        compiled = pattern.getCompiledRegExp()
++        # Number of characters before a match the pattern may look at (for example with a lookbehind).
++        lookbehind = type(pattern).__dict__.get('ONE_PASS_LOOKBEHIND', 0)
++        pieces: list[str] = []
++        last = 0
++        pos = startIndex
++        length = len(data)
++        while pos <= length:
++            restart = None
++            search_from = pos
++            if lookbehind and pieces and last == pos:
++                # Directly after a replacement the pattern must see the placeholder which would be in
++                # the rebuilt text, so try the positions it can reach in a small rebuilt window.
++                search_from = pos + lookbehind
++                context = ''.join(pieces[-2:])[-lookbehind:]
++                window = context + data[pos:pos + 256]
++                match = compiled.search(window, len(context))
++                if match is not None and match.start() < len(context) + lookbehind:
++                    node, start, end = pattern.handleMatch(match, window)
++                    if start is not None and end is not None:
++                        start += pos - len(context)
++                        end += pos - len(context)
++                        if node is not None:
++                            self.__processNode(node, patternIndex)
++                            pieces.append(data[last:start])
++                            pieces.append(self.__stashNode(node, pattern.type()))
++                            last = end
++                        pos = max(end, pos + 1) if node is None else end
++                        continue
++            for match in compiled.finditer(data, search_from):
++                node, start, end = pattern.handleMatch(match, data)
++                if start is None or end is None:
++                    continue
++                if node is not None:
++                    self.__processNode(node, patternIndex)
++                    pieces.append(data[last:start])
++                    pieces.append(self.__stashNode(node, pattern.type()))
++                    last = end
++                if node is None and end <= pos:
++                    # Avoid looping forever on a pattern which does not advance.
++                    end = pos + 1
++                restart = end
++                break
++            if restart is None:
++                break
++            pos = restart
++        if not pieces:
++            return data
++        pieces.append(data[last:])
++        return ''.join(pieces)
++
++    def __processElementText(
++        self, node: etree.Element, subnode: etree.Element, isText: bool = True, index: int | None = None
++    ) -> int:
+         """
+         Process placeholders in `Element.text` or `Element.tail`
+         of Elements popped from `self.stashed_nodes`.
+@@ -149,6 +246,10 @@ class InlineProcessor(Treeprocessor):
+             node: Parent node.
+             subnode: Processing node.
+             isText: Boolean variable, True - it's text, False - it's a tail.
++            index: The index of `subnode` in `node`, if known.
++
++        Returns:
++            The number of elements inserted into `node`.
+ 
+         """
+         if isText:
+@@ -161,13 +262,16 @@ class InlineProcessor(Treeprocessor):
+         childResult = self.__processPlaceholders(text, subnode, isText)
+ 
+         if not isText and node is not subnode:
+-            pos = list(node).index(subnode) + 1
++            if index is None or index >= len(node) or node[index] is not subnode:
++                index = list(node).index(subnode)
++            pos = index + 1
+         else:
+             pos = 0
+ 
+         childResult.reverse()
+         for newChild in childResult:
+             node.insert(pos, newChild[0])
++        return len(childResult)
+ 
+     def __processPlaceholders(
+         self,
+@@ -187,23 +291,33 @@ class InlineProcessor(Treeprocessor):
+             List with `ElementTree` elements with applied inline patterns.
+ 
+         """
++        # Text is collected and only joined when the element it belongs to changes, so that
++        # a long run of text and placeholders does not take quadratic time.
++        pending: list[str] = []
++
+         def linkText(text: str | None) -> None:
+             if text:
+-                if result:
+-                    if result[-1][0].tail:
+-                        result[-1][0].tail += text
+-                    else:
+-                        result[-1][0].tail = text
+-                elif not isText:
+-                    if parent.tail:
+-                        parent.tail += text
+-                    else:
+-                        parent.tail = text
+-                else:
+-                    if parent.text:
+-                        parent.text += text
+-                    else:
+-                        parent.text = text
++                pending.append(text)
++
++        def flush() -> None:
++            if not pending:
++                return
++            if result:
++                target, attr = result[-1][0], 'tail'
++            elif not isText:
++                target, attr = parent, 'tail'
++            else:
++                target, attr = parent, 'text'
++            existing = getattr(target, attr)
++            if existing:
++                value = existing + ''.join(pending)
++            elif len(pending) == 1:
++                value = pending[0]
++            else:
++                value = ''.join(pending)
++            setattr(target, attr, value)
++            pending.clear()
++
+         result = []
+         strartIndex = 0
+         while data:
+@@ -219,21 +333,25 @@ class InlineProcessor(Treeprocessor):
+                         linkText(text)
+ 
+                     if not isinstance(node, str):  # it's Element
++                        offset = -1
+                         for child in [node] + list(node):
+                             if child.tail:
+                                 if child.tail.strip():
+-                                    self.__processElementText(
+-                                        node, child, False
++                                    inserted = self.__processElementText(
++                                        node, child, False, offset
+                                     )
++                                    offset += inserted
+                             if child.text:
+                                 if child.text.strip():
+                                     self.__processElementText(child, child)
++                            offset += 1
+                     else:  # it's just a string
+                         linkText(node)
+                         strartIndex = phEndIndex
+                         continue
+ 
+                     strartIndex = phEndIndex
++                    flush()
+                     result.append((node, self.ancestors[:]))
+ 
+                 else:  # wrong placeholder
+@@ -248,6 +366,7 @@ class InlineProcessor(Treeprocessor):
+                 linkText(text)
+                 data = ""
+ 
++        flush()
+         return result
+ 
+     def __applyPattern(
+@@ -370,18 +489,21 @@ class InlineProcessor(Treeprocessor):
+         tree_parents = [] if ancestors is None else ancestors[:]
+ 
+         self.parent_map = {c: p for p in tree.iter() for c in p}
+-        stack = [(tree, tree_parents)]
++        stack = deque([(tree, tree_parents)])
+         self.__build_ancestors(tree, tree_parents)
+ 
+         while stack:
+-            currElement, parents = stack.pop(0)
++            currElement, parents = stack.popleft()
+ 
+             self.ancestors = parents
+             if currElement is not tree:
+                 self.ancestors.append(currElement.tag.lower())
+ 
+             insertQueue = []
+-            for child in currElement:
++            index = -1
++            while index + 1 < len(currElement):
++                index += 1
++                child = currElement[index]
+                 if child.text and not isinstance(
+                     child.text, util.AtomicString
+                 ):
+@@ -393,7 +515,7 @@ class InlineProcessor(Treeprocessor):
+                     )
+                     for item in lst:
+                         self.parent_map[item[0]] = child
+-                    stack += lst
++                    stack.extend(lst)
+                     insertQueue.append((child, lst))
+                     self.ancestors.pop()
+                 if child.tail:
+@@ -403,7 +525,7 @@ class InlineProcessor(Treeprocessor):
+                     tailResult = self.__processPlaceholders(tail, dumby, False)
+                     if dumby.tail:
+                         child.tail = dumby.tail
+-                    pos = list(currElement).index(child) + 1
++                    pos = index + 1
+                     tailResult.reverse()
+                     for newChild in tailResult:
+                         self.parent_map[newChild[0]] = currElement
+@@ -427,18 +549,21 @@ class PrettifyTreeprocessor(Treeprocessor):
+     """ Add line breaks to the html document. """
+ 
+     def _prettifyETree(self, elem: etree.Element) -> None:
+-        """ Recursively add line breaks to `ElementTree` children. """
++        """ Add line breaks to `ElementTree` children (all block level descendants are handled). """
+ 
+         i = "\n"
+-        if self.md.is_block_level(elem.tag) and elem.tag not in ['code', 'pre']:
+-            if (not elem.text or not elem.text.strip()) \
+-                    and len(elem) and self.md.is_block_level(elem[0].tag):
+-                elem.text = i
+-            for e in elem:
+-                if self.md.is_block_level(e.tag):
+-                    self._prettifyETree(e)
+-        if not elem.tail or not elem.tail.strip():
+-            elem.tail = i
++        stack = [elem]
++        while stack:
++            elem = stack.pop()
++            if self.md.is_block_level(elem.tag) and elem.tag not in ['code', 'pre']:
++                if (not elem.text or not elem.text.strip()) \
++                        and len(elem) and self.md.is_block_level(elem[0].tag):
++                    elem.text = i
++                for e in reversed(elem):
++                    if self.md.is_block_level(e.tag):
++                        stack.append(e)
++            if not elem.tail or not elem.tail.strip():
++                elem.tail = i
+ 
+     def run(self, root: etree.Element) -> None:
+         """ Add line breaks to `Element` object and its children. """
+@@ -484,4 +609,5 @@ class UnescapeTreeprocessor(Treeprocessor):
+                 elem.tail = self.unescape(elem.tail)
+             # Unescape attribute values
+             for key, value in elem.items():
+-                elem.set(key, self.unescape(value))
++                if isinstance(value, str):
++                    elem.set(key, self.unescape(value))

@@ -1,0 +1,3315 @@
+diff --git a/.spell-dict b/.spell-dict
+index 25847db..f70d2bc 100644
+--- a/.spell-dict
++++ b/.spell-dict
+@@ -109,8 +109,6 @@ refactored
+ refactors
+ registerExtension
+ rescan
+-rescanned
+-rescanning
+ resettable
+ richeland
+ RSS
+diff --git a/docs/changelog.md b/docs/changelog.md
+index 2020ed8..a2fd8ad 100644
+--- a/docs/changelog.md
++++ b/docs/changelog.md
+@@ -12,112 +12,10 @@ and this project adheres to the
+ [Python Version Specification](https://packaging.python.org/en/latest/specifications/version-specifiers/).
+ See the [Contributing Guide](contributing.md) for details.
+ 
+-## Unreleased
+-
+-### Fixed
+-
+-* Fix cubic processing time in the `legacy_attrs` extension for text with many
+-  `{@` that are not closed by a `}` (#1721).
+-* Footnote definitions are no longer recognized within a footnote definition,
+-  matching PHP Markdown Extra: an indented definition nested in another
+-  footnote's content now remains as text in the parent footnote instead of
+-  being silently dropped and leaving references pointing at a missing
+-  `#fn:` anchor (#1681). When the `footnotes` extension is enabled, link
+-  reference definitions can no longer use an identifier starting with `^`,
+-  which is footnote definition syntax; without the extension the core
+-  behavior is unchanged.
+-* The `fenced_code` extension no longer raises `TypeError` for boolean options (e.g.
+-  `linenums=true`) set with `attr_list` when `codehilite` is not enabled. The values
+-  are now serialized like any other attribute (#1713).
+-
+-## [3.11.4] - 2026-11-25
+-
+-### Fixed
+-
+-* Fix quadratic rendering time for many unclosed square brackets in links
+-  and images (#798).
+-* The `footnotes` extension no longer takes quadratic time to assign ids
+-  to many references to the same footnote (#1726).
+-* Release the parsed tree and source lines in `reset()` so a reused `Markdown`
+-  instance no longer retains the last document in memory (#1725).
+-* The `toc` extension no longer raises `TypeError` for a heading whose
+-  `data-toc-label` attribute is present but valueless, as the `attr_list`
+-  extension's bare-attribute syntax (`{: data-toc-label }`) writes it: like a
+-  heading with no `data-toc-label`, its text is used as the TOC name (#1712).
+-* The `toc` extension no longer raises `TypeError` for a heading whose `id`
+-  attribute is present but valueless, as the `attr_list` extension's
+-  bare-attribute syntax (`{id}`) writes it: like a heading with no `id` at
+-  all, it now gets a generated slug (#1705).
+-* Fix for complex cases in new emphasis handling where text could be
+-  unexpectedly dropped (#1694).
+-* Fix rule of 3 handling in new emphasis handling where an opener skipped by
+-  the rule could still be paired with the closer, dropping text (#1694).
+-* Fix the unused part of a partially consumed closing delimiter run being
+-  classified using the replacement placeholder instead of the text that
+-  preceded it (#1694).
+-* Fix quadratic processing time in the `fenced_code` extension for documents
+-  with many fenced code blocks (#1660).
+-* Reduce processing time for long blocks which are split into many smaller
+-  blocks: the rest of the block is no longer scanned with a regular expression
+-  for a hash header or an admonition when it cannot contain one, and Setext
+-  headers no longer split and rejoin the rest of the block (#1703).
+-* Stop list nesting short of the interpreter's recursion limit, as blockquote
+-  nesting already is, instead of raising `RecursionError` on a deeply nested
+-  list. The markers which no longer nest are kept as text (#1679).
+-* Fix quadratic-time splitting of a list block whose items span many lines,
+-  which dominated the time taken to render a deeply nested list (#1679).
+-* Stop definition list nesting short of the recursion limit, so deeply nested
+-  definitions are kept as text instead of raising an uncaught
+-  `RecursionError` (#1700).
+-* Fix quadratic processing time in the `tables` extension for long blocks which
+-  are split into many smaller blocks, such as many headers with no blank lines
+-  between them (#1704).
+-* Fix quadratic processing time in emphasis handling for many unclosed openers
+-  which the rule of 3 keeps an ambiguous closer from pairing with, such as
+-  `*a **b` repeated (#1720).
+-* Abbreviation definitions in the `abbr` extension no longer span lines. A
+-  line which starts with `*[` but is not a definition was read up to a later
+-  definition in the same block, dropping the lines in between, and many such
+-  lines in one block took quadratic time (#1728).
+-
+-## [3.11.3] - 2026-11-05
+-
+-### Fixed
+-
+-* Fix cases in new emphasis handling that did not handle long chains of tokens
+-  like they should (#1690).
+-* Fix quadratic-time parsing of many consecutive reference definitions, and of
+-  many consecutive footnote definitions in the `footnotes` extension (#1678).
+-* Support automatic links with URL schemes other than HTTP and FTP, such as
+-  `<ssh://example.org>` (#1244).
+-* Fix quadratic-time id generation in the `toc` extension when many headers
+-  share the same text (#1673).
+-* Ignore glossary abbreviations with empty definitions after inline elements,
+-  consistently with abbreviations before inline elements (#1677).
+-* Strip complete HTML tags with quoted `>` characters from `toc` labels and
+-  generated heading IDs (#1671).
+-* Fix quadratic-time regex backtracking in `attr_list` when a block ends with an
+-  unclosed attribute list followed by a long run of spaces, e.g. a line
+-  consisting only of `{` and some text with many trailing spaces (#1656).
+-* Fix quadratic-time regex backtracking in hash headers when a long run of `#`
+-  characters is followed by more text on the same line (#1672).
+-* Fix quadratic time when a document contains many unclosed HTML comments (`<!--`
+-  with no matching `-->`) (#1676).
+-* Fix regression in `BacktickInlineProcessor` where text could be lost when
+-  opening and closing backticks did not match (#1668).
+-* Escape the language name in the `codehilite` extension's non-Pygments output
+-  to maintain consistency with Pygments output (#1667).
+-* Preserve attributes without a value in the `attr_list` extension exactly as
+-  provided, rather than rendering them as `key="key"`, so the same source
+-  renders consistently under both the `html` and `xhtml` output formats
+-  (#1501).
+-
+ ## [3.11.2] - 2026-10-19
+ 
+ ### Fixed
+ 
+-* Sanitize attribute names in the `fenced_code` and `legacy_attrs` extensions so an
+-  attribute name cannot break out of its tag and inject markup (#1663).
+ * For backwards compatibility, revert the enforcement of CommonMark style
+   punctuation rules (#1657).
+ 
+diff --git a/markdown/blockprocessors.py b/markdown/blockprocessors.py
+index 11ff0dd..89e9d33 100644
+--- a/markdown/blockprocessors.py
++++ b/markdown/blockprocessors.py
+@@ -172,12 +172,8 @@ class ListIndentProcessor(BlockProcessor):
+         self.INDENT_RE = re.compile(r'^(([ ]{%s})+)' % self.tab_length)
+ 
+     def test(self, parent: etree.Element, block: str) -> bool:
+-        # A list calls `parseBlocks` once per level of nesting, so the
+-        # nesting has to stop short of the interpreter's limit. The markers which no
+-        # longer nest are kept as text, as they are for a blockquote.
+         return block.startswith(' '*self.tab_length) and \
+             not self.parser.state.isstate('detabbed') and \
+-            not util.nearing_recursion_limit() and \
+             (parent.tag in self.ITEM_TYPES or
+                 (len(parent) and parent[-1] is not None and
+                     (parent[-1].tag in self.LIST_TYPES)))
+@@ -358,9 +354,7 @@ class OListProcessor(BlockProcessor):
+                                     (self.tab_length, self.tab_length * 2 - 1))
+ 
+     def test(self, parent: etree.Element, block: str) -> bool:
+-        # As in `ListIndentProcessor`, nesting stops short of the recursion limit.
+-        # `UListProcessor` inherits this method, so unordered lists are covered too.
+-        return bool(self.RE.match(block)) and not util.nearing_recursion_limit()
++        return bool(self.RE.match(block))
+ 
+     def run(self, parent: etree.Element, blocks: list[str]) -> None:
+         # Check for multiple items in one block.
+@@ -423,10 +417,7 @@ class OListProcessor(BlockProcessor):
+ 
+     def get_items(self, block: str) -> list[str]:
+         """ Break a block into list items. """
+-        # The lines of an item are collected in a list and joined once at the end.
+-        # Appending per line, as in `item = '{}\n{}'.format(item, line)`, copies the
+-        # whole item every time, which is quadratic in the number of lines of an item.
+-        items: list[list[str]] = []
++        items = []
+         for line in block.split('\n'):
+             m = self.CHILD_RE.match(line)
+             if m:
+@@ -437,18 +428,18 @@ class OListProcessor(BlockProcessor):
+                     INTEGER_RE = re.compile(r'(\d+)')
+                     self.STARTSWITH = INTEGER_RE.match(m.group(1)).group()
+                 # Append to the list
+-                items.append([m.group(3)])
++                items.append(m.group(3))
+             elif self.INDENT_RE.match(line):
+                 # This is an indented (possibly nested) item.
+-                if items[-1][0].startswith(' '*self.tab_length):
++                if items[-1].startswith(' '*self.tab_length):
+                     # Previous item was indented. Append to that item.
+-                    items[-1].append(line)
++                    items[-1] = '{}\n{}'.format(items[-1], line)
+                 else:
+-                    items.append([line])
++                    items.append(line)
+             else:
+                 # This is another line of previous item. Append to that item.
+-                items[-1].append(line)
+-        return ['\n'.join(item) for item in items]
++                items[-1] = '{}\n{}'.format(items[-1], line)
++        return items
+ 
+ 
+ class UListProcessor(OListProcessor):
+@@ -467,12 +458,10 @@ class HashHeaderProcessor(BlockProcessor):
+     """ Process Hash Headers. """
+ 
+     # Detect a header at start of any line in block
+-    RE = re.compile(r'(?:^|\n)(?P<level>#{1,6})(?P<header>(?:\\.|[^\\#]|#+(?=[^#\n]))*?)#*(?:\n|$)')
++    RE = re.compile(r'(?:^|\n)(?P<level>#{1,6})(?P<header>(?:\\.|[^\\])*?)#*(?:\n|$)')
+ 
+     def test(self, parent: etree.Element, block: str) -> bool:
+-        # Check for a line starting with `#` before running the regex, which is
+-        # slow to scan long blocks.
+-        return (block.startswith('#') or '\n#' in block) and bool(self.RE.search(block))
++        return bool(self.RE.search(block))
+ 
+     def run(self, parent: etree.Element, blocks: list[str]) -> None:
+         block = blocks.pop(0)
+@@ -511,7 +500,7 @@ class SetextHeaderProcessor(BlockProcessor):
+         return bool(self.RE.match(block))
+ 
+     def run(self, parent: etree.Element, blocks: list[str]) -> None:
+-        lines = blocks.pop(0).split('\n', 2)
++        lines = blocks.pop(0).split('\n')
+         # Determine level. `=` is 1 and `-` is 2.
+         if lines[1].startswith('='):
+             level = 1
+@@ -521,7 +510,7 @@ class SetextHeaderProcessor(BlockProcessor):
+         h.text = lines[0].strip()
+         if len(lines) > 2:
+             # Block contains additional lines. Add to  master blocks for later.
+-            blocks.insert(0, lines[2])
++            blocks.insert(0, '\n'.join(lines[2:]))
+ 
+ 
+ class HRProcessor(BlockProcessor):
+@@ -599,25 +588,16 @@ class ReferenceProcessor(BlockProcessor):
+         block = blocks.pop(0)
+         m = self.RE.search(block)
+         if m:
+-            start = end = m.start()
+-            # Record the definitions on the following lines in this pass rather
+-            # than one per pass through the block processors. A definition after
+-            # the first which spans lines is left for the next pass, as another
+-            # processor may claim part of it.
+-            for m in self.RE.finditer(block, start):
+-                if m.start() > start and (block[end:m.start()].strip('\n') or '\n' in m.group()):
+-                    break
+-                id = m.group(1).strip().lower()
+-                link = m.group(2).lstrip('<').rstrip('>')
+-                title = m.group(5) or m.group(6)
+-                self.parser.md.references[id] = (link, title)
+-                end = m.end()
+-            if block[end:].strip():
++            id = m.group(1).strip().lower()
++            link = m.group(2).lstrip('<').rstrip('>')
++            title = m.group(5) or m.group(6)
++            self.parser.md.references[id] = (link, title)
++            if block[m.end():].strip():
+                 # Add any content after match back to blocks as separate block
+-                blocks.insert(0, block[end:].lstrip('\n'))
+-            if block[:start].strip():
++                blocks.insert(0, block[m.end():].lstrip('\n'))
++            if block[:m.start()].strip():
+                 # Add any content before match back to blocks as separate block
+-                blocks.insert(0, block[:start].rstrip('\n'))
++                blocks.insert(0, block[:m.start()].rstrip('\n'))
+             return True
+         # No match. Restore block.
+         blocks.insert(0, block)
+diff --git a/markdown/extensions/abbr.py b/markdown/extensions/abbr.py
+index 320ee52..9f60981 100644
+--- a/markdown/extensions/abbr.py
++++ b/markdown/extensions/abbr.py
+@@ -119,10 +119,9 @@ class AbbrTreeprocessor(Treeprocessor):
+             index = list(parent).index(el) + 1
+             if not isinstance(tail, AtomicString):
+                 for m in reversed(list(self.RE.finditer(tail))):
+-                    if self.abbrs[m.group(0)]:
+-                        abbr = self.create_element(self.abbrs[m.group(0)], m.group(0), tail[m.end():])
+-                        parent.insert(index, abbr)
+-                        tail = tail[:m.start()]
++                    abbr = self.create_element(self.abbrs[m.group(0)], m.group(0), tail[m.end():])
++                    parent.insert(index, abbr)
++                    tail = tail[:m.start()]
+                 el.tail = tail
+ 
+     def run(self, root: etree.Element) -> etree.Element | None:
+@@ -141,7 +140,7 @@ class AbbrTreeprocessor(Treeprocessor):
+ class AbbrBlockprocessor(BlockProcessor):
+     """ Parse text for abbreviation references. """
+ 
+-    RE = re.compile(r'^[*]\[(?P<abbr>[^\\\n]*?)\][ ]?:[ ]*\n?[ ]*(?P<title>.*)$', re.MULTILINE)
++    RE = re.compile(r'^[*]\[(?P<abbr>[^\\]*?)\][ ]?:[ ]*\n?[ ]*(?P<title>.*)$', re.MULTILINE)
+ 
+     def __init__(self, parser: BlockParser, abbrs: dict):
+         self.abbrs: dict = abbrs
+diff --git a/markdown/extensions/admonition.py b/markdown/extensions/admonition.py
+index cf2073d..37a7136 100644
+--- a/markdown/extensions/admonition.py
++++ b/markdown/extensions/admonition.py
+@@ -130,10 +130,7 @@ class AdmonitionProcessor(BlockProcessor):
+ 
+     def test(self, parent: etree.Element, block: str) -> bool:
+ 
+-        # Check for the marker before running the regex, which is slow to scan
+-        # long blocks. Blocks which other processors split one line at a time
+-        # get tested again and again.
+-        if '!!!' in block and self.RE.search(block):
++        if self.RE.search(block):
+             return True
+         else:
+             return self.parse_content(parent, block)[0] is not None
+diff --git a/markdown/extensions/attr_list.py b/markdown/extensions/attr_list.py
+index 060e476..5182880 100644
+--- a/markdown/extensions/attr_list.py
++++ b/markdown/extensions/attr_list.py
+@@ -28,7 +28,6 @@ from __future__ import annotations
+ from typing import TYPE_CHECKING
+ 
+ from . import Extension
+-from ..serializers import BOOLEAN_ATTRIBUTES
+ from ..treeprocessors import Treeprocessor
+ import re
+ 
+@@ -55,12 +54,7 @@ def _handle_word(s, t):
+         return '.', t[1:]
+     if t.startswith('#'):
+         return 'id', t[1:]
+-    # A word without a value is a valueless attribute. It is represented
+-    # internally with a value of `None` so that what the user provided can
+-    # be preserved. Consumers which assign the attribute to an element are
+-    # responsible for restoring the historic `key="key"` representation
+-    # for known boolean attributes (see `AttrListTreeprocessor.assign_attrs`).
+-    return t, None
++    return t, t
+ 
+ 
+ _scanner = re.Scanner([
+@@ -72,11 +66,9 @@ _scanner = re.Scanner([
+ ])
+ 
+ 
+-def get_attrs_and_remainder(attrs_string: str) -> tuple[list[tuple[str, str | None]], str]:
++def get_attrs_and_remainder(attrs_string: str) -> tuple[list[tuple[str, str]], str]:
+     """ Parse attribute list and return a list of attribute tuples.
+ 
+-    Attributes provided without a value are returned with a value of `None`.
+-
+     Additionally, return any text that remained after a curly brace. In typical cases, its presence
+     should mean that the input does not match the intended attribute list syntax.
+     """
+@@ -87,7 +79,7 @@ def get_attrs_and_remainder(attrs_string: str) -> tuple[list[tuple[str, str | No
+     return attrs, remainder
+ 
+ 
+-def get_attrs(str: str) -> list[tuple[str, str | None]]:  # pragma: no cover
++def get_attrs(str: str) -> list[tuple[str, str]]:  # pragma: no cover
+     """ Soft-deprecated. Prefer `get_attrs_and_remainder`. """
+     return get_attrs_and_remainder(str)[0]
+ 
+@@ -96,28 +88,17 @@ def isheader(elem: Element) -> bool:
+     return elem.tag in ['h1', 'h2', 'h3', 'h4', 'h5', 'h6']
+ 
+ 
+-NAME_RE = re.compile(r'[^A-Z_a-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u02ff'
+-                     r'\u0370-\u037d\u037f-\u1fff\u200c-\u200d'
+-                     r'\u2070-\u218f\u2c00-\u2fef\u3001-\ud7ff'
+-                     r'\uf900-\ufdcf\ufdf0-\ufffd'
+-                     r'\:\-\.0-9\u00b7\u0300-\u036f\u203f-\u2040]+')
+-
+-
+-def sanitize_name(name: str) -> str:
+-    """
+-    Sanitize name as 'an XML Name, minus the `:`.'
+-    See <https://www.w3.org/TR/REC-xml-names/#NT-NCName>.
+-    """
+-    return NAME_RE.sub('_', name)
+-
+-
+ class AttrListTreeprocessor(Treeprocessor):
+ 
+-    BASE_RE = r'\{\:?[ ]*([^\}\n ][^\n]*)\}'
++    BASE_RE = r'\{\:?[ ]*([^\}\n ][^\n]*)[ ]*\}'
+     HEADER_RE = re.compile(r'[ ]+{}[ ]*$'.format(BASE_RE))
+     BLOCK_RE = re.compile(r'\n[ ]*{}[ ]*$'.format(BASE_RE))
+     INLINE_RE = re.compile(r'^{}'.format(BASE_RE))
+-    NAME_RE = NAME_RE
++    NAME_RE = re.compile(r'[^A-Z_a-z\u00c0-\u00d6\u00d8-\u00f6\u00f8-\u02ff'
++                         r'\u0370-\u037d\u037f-\u1fff\u200c-\u200d'
++                         r'\u2070-\u218f\u2c00-\u2fef\u3001-\ud7ff'
++                         r'\uf900-\ufdcf\ufdf0-\ufffd'
++                         r'\:\-\.0-9\u00b7\u0300-\u036f\u203f-\u2040]+')
+ 
+     def run(self, doc: Element) -> None:
+         for elem in doc.iter():
+@@ -198,18 +179,6 @@ class AttrListTreeprocessor(Treeprocessor):
+                     elem.set('class', '{} {}'.format(cls, v))
+                 else:
+                     elem.set('class', v)
+-            elif v is None:
+-                # assign a valueless attribute. Maintain the historic
+-                # `key="key"` representation only for known boolean
+-                # attributes (which differ per output format). For any
+-                # other attribute, preserve what the user provided by
+-                # keeping the value as `None`, which the serializer
+-                # renders as the bare attribute name.
+-                name = self.sanitize_name(k)
+-                if name.lower() in BOOLEAN_ATTRIBUTES.get(self.md.output_format, frozenset()):
+-                    elem.set(name, name)
+-                else:
+-                    elem.set(name, None)
+             else:
+                 # assign attribute `k` with `v`
+                 elem.set(self.sanitize_name(k), v)
+@@ -221,7 +190,7 @@ class AttrListTreeprocessor(Treeprocessor):
+         Sanitize name as 'an XML Name, minus the `:`.'
+         See <https://www.w3.org/TR/REC-xml-names/#NT-NCName>.
+         """
+-        return sanitize_name(name)
++        return self.NAME_RE.sub('_', name)
+ 
+ 
+ class AttrListExtension(Extension):
+diff --git a/markdown/extensions/codehilite.py b/markdown/extensions/codehilite.py
+index 1db9b99..ccf7924 100644
+--- a/markdown/extensions/codehilite.py
++++ b/markdown/extensions/codehilite.py
+@@ -24,7 +24,6 @@ from __future__ import annotations
+ from . import Extension
+ from ..treeprocessors import Treeprocessor
+ from ..util import parseBoolValue
+-from ..serializers import _escape_attrib_html
+ from typing import TYPE_CHECKING, Callable, Any
+ 
+ if TYPE_CHECKING:  # pragma: no cover
+@@ -180,7 +179,7 @@ class CodeHilite:
+             txt = txt.replace('"', '&quot;')
+             classes = []
+             if self.lang:
+-                classes.append('{}{}'.format(self.lang_prefix, _escape_attrib_html(self.lang)))
++                classes.append('{}{}'.format(self.lang_prefix, self.lang))
+             if self.options['linenos']:
+                 classes.append('linenums')
+             class_str = ''
+diff --git a/markdown/extensions/def_list.py b/markdown/extensions/def_list.py
+index fe9be0c..03d8b9c 100644
+--- a/markdown/extensions/def_list.py
++++ b/markdown/extensions/def_list.py
+@@ -23,7 +23,6 @@ from __future__ import annotations
+ 
+ from . import Extension
+ from ..blockprocessors import BlockProcessor, ListIndentProcessor
+-from .. import util
+ import xml.etree.ElementTree as etree
+ import re
+ 
+@@ -35,10 +34,7 @@ class DefListProcessor(BlockProcessor):
+     NO_INDENT_RE = re.compile(r'^[ ]{0,3}[^ :]')
+ 
+     def test(self, parent: etree.Element, block: str) -> bool:
+-        # A definition calls `parseBlocks` on its content, which can contain
+-        # further definitions, so the nesting has to stop short of the
+-        # interpreter's limit, as it does for blockquotes and lists.
+-        return bool(self.RE.search(block)) and not util.nearing_recursion_limit()
++        return bool(self.RE.search(block))
+ 
+     def run(self, parent: etree.Element, blocks: list[str]) -> bool | None:
+ 
+diff --git a/markdown/extensions/fenced_code.py b/markdown/extensions/fenced_code.py
+index 9ff1b28..603f0bc 100644
+--- a/markdown/extensions/fenced_code.py
++++ b/markdown/extensions/fenced_code.py
+@@ -25,9 +25,9 @@ from textwrap import dedent
+ from . import Extension
+ from ..preprocessors import Preprocessor
+ from .codehilite import CodeHilite, CodeHiliteExtension, parse_hl_lines
+-from .attr_list import get_attrs_and_remainder, sanitize_name, AttrListExtension
++from .attr_list import get_attrs_and_remainder, AttrListExtension
+ from ..util import parseBoolValue
+-from ..serializers import _escape_attrib_html, BOOLEAN_ATTRIBUTES
++from ..serializers import _escape_attrib_html
+ import re
+ from typing import TYPE_CHECKING, Any, Iterable
+ 
+@@ -102,9 +102,6 @@ class FencedBlockPreprocessor(Preprocessor):
+             self.checked_for_deps = True
+ 
+         text = "\n".join(lines)
+-        # Collect the output in pieces, as rebuilding the full text after each block is quadratic.
+-        pieces: list[str] = []
+-        last = 0
+         index = 0
+         while 1:
+             m = self.FENCED_BLOCK_RE.search(text, index)
+@@ -160,46 +157,25 @@ class FencedBlockPreprocessor(Preprocessor):
+                         # pairs were defined on the code block, and the `use_pygments` key was not set to `True`. The
+                         # `use_pygments` key could be either set to `False` or not defined. It is omitted from output.
+                         kv_pairs = ''.join(
+-                            self._format_attr(k, v)
+-                            for k, v in config.items() if k != 'use_pygments'
++                            f' {k}="{_escape_attrib_html(v)}"' for k, v in config.items() if k != 'use_pygments'
+                         )
+                     code = self._escape(m.group('code'))
+                     code = f'<pre{id_attr}{class_attr}><code{lang_attr}{kv_pairs}>{code}</code></pre>'
+ 
+                 placeholder = self.md.htmlStash.store(code)
+-                pieces.append(f'{text[last:m.start()]}\n{placeholder}\n')
++                text = f'{text[:m.start()]}\n{placeholder}\n{text[m.end():]}'
+                 # Continue from after the replaced text in the next iteration.
+-                index = last = m.end()
++                index = m.start() + 1 + len(placeholder)
+             else:
+                 break
+-        pieces.append(text[last:])
+-        return "".join(pieces).split("\n")
+-
+-    def _format_attr(self, key: str, value: Any) -> str:
+-        """ Serialize a key/value pair for the `code` element as the serializer would. """
+-        key = sanitize_name(key)
+-        if value is None:
+-            return f' {key}'
+-        if value is True:
+-            if self.md.output_format == 'html' and key in BOOLEAN_ATTRIBUTES['html']:
+-                return f' {key}'
+-            return f' {key}="{key}"'
+-        if value is False:
+-            return ''
+-        return f' {key}="{_escape_attrib_html(value)}"'
+-
+-    def handle_attrs(
+-        self, attrs: Iterable[tuple[str, str | None]]
+-    ) -> tuple[str, list[str], dict[str, Any]]:
++        return text.split("\n")
++
++    def handle_attrs(self, attrs: Iterable[tuple[str, str]]) -> tuple[str, list[str], dict[str, Any]]:
+         """ Return tuple: `(id, [list, of, classes], {configs})` """
+         id = ''
+         classes = []
+         configs = {}
+         for k, v in attrs:
+-            if v is None:
+-                # A valueless attribute is a flag: preserve the
+-                # historic behavior of using the key as its own value.
+-                v = k
+             if k == 'id':
+                 id = v
+             elif k == '.':
+diff --git a/markdown/extensions/footnotes.py b/markdown/extensions/footnotes.py
+index be3b313..1aa5fcb 100644
+--- a/markdown/extensions/footnotes.py
++++ b/markdown/extensions/footnotes.py
+@@ -20,7 +20,7 @@ for details.
+ from __future__ import annotations
+ 
+ from . import Extension
+-from ..blockprocessors import BlockProcessor, ReferenceProcessor
++from ..blockprocessors import BlockProcessor
+ from ..inlinepatterns import InlineProcessor
+ from ..treeprocessors import Treeprocessor
+ from ..postprocessors import Postprocessor
+@@ -76,7 +76,6 @@ class FootnoteExtension(Extension):
+         self.unique_prefix = 0
+         self.found_refs: dict[str, int] = {}
+         self.used_refs: set[str] = set()
+-        self.last_refs: dict[str, str] = {}
+ 
+         # Backward compatibility with old '%d' placeholder
+         self.setConfig('BACKLINK_TITLE', self.getConfig("BACKLINK_TITLE").replace("%d", "{}"))
+@@ -89,7 +88,6 @@ class FootnoteExtension(Extension):
+         | Class Instance                                                              | Registry                                                         | Name   | Priority |
+         | --------------------------------------------------------------------------- | ---------------------------------------------------------------- | ------ | :------: |
+         | [`FootnoteBlockProcessor`][markdown.extensions.footnotes.FootnoteBlockProcessor] | [`blockprocessors`][markdown.blockprocessors.build_block_parser] | `footnote` | `17` |
+-        | [`FootnoteReferenceProcessor`][markdown.extensions.footnotes.FootnoteReferenceProcessor] | [`blockprocessors`][markdown.blockprocessors.build_block_parser] | `reference` | `15` |
+         | [`FootnoteInlineProcessor`][markdown.extensions.footnotes.FootnoteInlineProcessor] | [`inlinepatterns`][markdown.inlinepatterns.build_inlinepatterns] | `footnote` | `175` |
+         | [`FootnoteTreeprocessor`][markdown.extensions.footnotes.FootnoteTreeprocessor] | [`treeprocessors`][markdown.treeprocessors.build_treeprocessors] | `footnote` | `50` |
+         | [`FootnoteReorderingProcessor`][markdown.extensions.footnotes.FootnoteReorderingProcessor] | [`treeprocessors`][markdown.treeprocessors.build_treeprocessors] | `footnote-reorder` | `19` |
+@@ -104,12 +102,6 @@ class FootnoteExtension(Extension):
+         # Insert a `blockprocessor` before `ReferencePreprocessor`
+         md.parser.blockprocessors.register(FootnoteBlockProcessor(self), 'footnote', 17)
+ 
+-        # Replace the core `ReferenceProcessor` (same name and priority)
+-        # while this extension is loaded, so a definition starting with
+-        # `^` is never taken as a link reference. Without the extension
+-        # the core processor -- and its behavior -- is untouched.
+-        md.parser.blockprocessors.register(FootnoteReferenceProcessor(md.parser), 'reference', 15)
+-
+         # Insert an inline pattern before `ImageReferencePattern`
+         FOOTNOTE_RE = r'\[\^([^\]]*)\]'  # blah blah [^1] blah
+         md.inlinePatterns.register(FootnoteInlineProcessor(FOOTNOTE_RE, self), 'footnote', 175)
+@@ -140,11 +132,6 @@ class FootnoteExtension(Extension):
+         self.unique_prefix += 1
+         self.found_refs = {}
+         self.used_refs = set()
+-        self.last_refs = {}
+-        # While footnote content is being rendered, definitions found in it
+-        # are not recognized (matching PHP Markdown Extra): a definition
+-        # nested in another footnote's content remains part of that content.
+-        self.parsing_footnotes = False
+ 
+     def unique_ref(self, reference: str, found: bool = False) -> str:
+         """ Get a unique reference if there are duplicates. """
+@@ -152,10 +139,6 @@ class FootnoteExtension(Extension):
+             return reference
+ 
+         original_ref = reference
+-        # Resume from the last reference issued for this footnote. Every reference
+-        # before it is already in `used_refs`, so restarting from `original_ref` would
+-        # only rebuild them all again, which is quadratic in the number of duplicates.
+-        reference = self.last_refs.get(original_ref, original_ref)
+         while reference in self.used_refs:
+             ref, rest = reference.split(self.get_separator(), 1)
+             m = RE_REF_ID.match(ref)
+@@ -165,7 +148,6 @@ class FootnoteExtension(Extension):
+                 reference = '%s%d%s%s' % (ref, 2, self.get_separator(), rest)
+ 
+         self.used_refs.add(reference)
+-        self.last_refs[original_ref] = reference
+         if original_ref in self.found_refs:
+             self.found_refs[original_ref] += 1
+         else:
+@@ -237,11 +219,7 @@ class FootnoteExtension(Extension):
+             # Parse footnote with surrogate parent as `li` cannot be used.
+             # List block handlers have special logic to deal with `li`.
+             # When we are done parsing, we will copy everything over to `li`.
+-            self.parsing_footnotes = True
+-            try:
+-                self.parser.parseChunk(surrogate_parent, self.footnotes[id])
+-            finally:
+-                self.parsing_footnotes = False
++            self.parser.parseChunk(surrogate_parent, self.footnotes[id])
+             for el in list(surrogate_parent):
+                 li.append(el)
+                 surrogate_parent.remove(el)
+@@ -265,28 +243,6 @@ class FootnoteExtension(Extension):
+         return div
+ 
+ 
+-class FootnoteReferenceProcessor(ReferenceProcessor):
+-    """ Process link references, except footnote definitions.
+-
+-    The core knows nothing about extensions, so the core
+-    `ReferenceProcessor` is replaced -- only while this extension is
+-    loaded -- with one that does not treat a definition whose
+-    identifier starts with `^` as a link reference: that is footnote
+-    definition syntax. This matters inside footnote content, where
+-    the `FootnoteBlockProcessor` is disabled: without this, a nested
+-    definition would be swallowed as a link reference instead of
+-    remaining as text in the parent footnote.
+-
+-    The pattern is `ReferenceProcessor.RE` with a negative look-ahead
+-    for a leading `^` on the identifier; keep the two in sync.
+-    """
+-
+-    RE = re.compile(
+-        r'^[ ]{0,3}\[((?!\^)[^\[\]]*)\]:[ ]*(?:\n[ ]*)?([^\s]+)[ ]*(?:\n[ ]*)?((["\'])(.*)\4[ ]*|\((.*)\)[ ]*)?$',
+-        re.MULTILINE
+-    )
+-
+-
+ class FootnoteBlockProcessor(BlockProcessor):
+     """ Find footnote definitions and store for later use. """
+ 
+@@ -303,25 +259,8 @@ class FootnoteBlockProcessor(BlockProcessor):
+         """ Find, set, and remove footnote definitions. """
+         block = blocks.pop(0)
+ 
+-        if self.footnotes.parsing_footnotes:
+-            # Footnote definitions are not recognized within a footnote
+-            # definition. Leave the block as content of the footnote
+-            # currently being rendered.
+-            blocks.insert(0, block)
+-            return False
+-
+         m = self.RE.search(block)
+         if m:
+-            preceding = block[:m.start()]
+-            # Record the definitions which are directly followed by another
+-            # definition in this pass rather than one per pass through the block
+-            # processors.
+-            for m2 in self.RE.finditer(block, m.end()):
+-                if block[m.end():m2.start()].strip('\n'):
+-                    break
+-                self.footnotes.setFootnote(m.group(1), m.group(2).rstrip())
+-                m = m2
+-
+             id = m.group(1)
+             fn_blocks = [m.group(2)]
+ 
+@@ -345,9 +284,9 @@ class FootnoteBlockProcessor(BlockProcessor):
+             footnote = "\n\n".join(fn_blocks)
+             self.footnotes.setFootnote(id, footnote.rstrip())
+ 
+-            if preceding.strip():
++            if block[:m.start()].strip():
+                 # Add any content before match back to blocks as separate block
+-                blocks.insert(0, preceding.rstrip('\n'))
++                blocks.insert(0, block[:m.start()].rstrip('\n'))
+             return True
+         # No match. Restore block.
+         blocks.insert(0, block)
+diff --git a/markdown/extensions/legacy_attrs.py b/markdown/extensions/legacy_attrs.py
+index bd6d410..44aaf99 100644
+--- a/markdown/extensions/legacy_attrs.py
++++ b/markdown/extensions/legacy_attrs.py
+@@ -33,7 +33,6 @@ from __future__ import annotations
+ import re
+ from markdown.treeprocessors import Treeprocessor, isString
+ from markdown.extensions import Extension
+-from markdown.extensions.attr_list import sanitize_name
+ from typing import TYPE_CHECKING
+ 
+ if TYPE_CHECKING:  # pragma: no cover
+@@ -57,19 +56,9 @@ class LegacyAttrs(Treeprocessor):
+ 
+     def handleAttributes(self, el: etree.Element, txt: str) -> str:
+         """ Set attributes and return text without definitions. """
+-        # Neither part of a definition can contain `}`, so one that starts at `{@` ends at the next
+-        # `}`, and if the first `{@` before a `}` does not match, no later one before it can. Matching
+-        # only there avoids `ATTR_RE.sub` rescanning to the end of the text from every `{@`.
+-        parts = txt.split('}')
+-        for i in range(len(parts) - 1):
+-            part = parts[i] + '}'
+-            start = part.find('{@')
+-            m = ATTR_RE.match(part, start) if start != -1 else None
+-            if m:
+-                el.set(sanitize_name(m.group(1)), m.group(2).replace('\n', ' '))
+-                part = part[:start]
+-            parts[i] = part
+-        return ''.join(parts)
++        def attributeCallback(match: re.Match[str]):
++            el.set(match.group(1), match.group(2).replace('\n', ' '))
++        return ATTR_RE.sub(attributeCallback, txt)
+ 
+ 
+ class LegacyAttrExtension(Extension):
+diff --git a/markdown/extensions/tables.py b/markdown/extensions/tables.py
+index 1a230db..c537a6b 100644
+--- a/markdown/extensions/tables.py
++++ b/markdown/extensions/tables.py
+@@ -55,9 +55,7 @@ class TableProcessor(BlockProcessor):
+         Keep border check and separator row do avoid repeating the work.
+         """
+         is_table = False
+-        # Only the first two rows are needed in most cases. Splitting the whole
+-        # block here would make every test linear in the size of the block.
+-        rows = [row.strip(' ') for row in block.split('\n', 2)[:2]]
++        rows = [row.strip(' ') for row in block.split('\n')]
+         if len(rows) > 1:
+             header0 = rows[0]
+             self.border = PIPE_NONE
+@@ -71,11 +69,10 @@ class TableProcessor(BlockProcessor):
+ 
+             # Each row in a single column table needs at least one pipe.
+             if not is_table and row0_len == 1 and self.border:
+-                for row in block.split('\n')[1:]:
+-                    row = row.strip(' ')
+-                    is_table = row.startswith('|')
++                for index in range(1, len(rows)):
++                    is_table = rows[index].startswith('|')
+                     if not is_table:
+-                        is_table = self.RE_END_BORDER.search(row) is not None
++                        is_table = self.RE_END_BORDER.search(rows[index]) is not None
+                     if not is_table:
+                         break
+ 
+diff --git a/markdown/extensions/toc.py b/markdown/extensions/toc.py
+index 57960ad..0681254 100644
+--- a/markdown/extensions/toc.py
++++ b/markdown/extensions/toc.py
+@@ -24,7 +24,6 @@ from ..treeprocessors import Treeprocessor
+ from ..util import parseBoolValue, AMP_SUBSTITUTE, deprecated, HTML_PLACEHOLDER_RE, AtomicString
+ from ..treeprocessors import UnescapeTreeprocessor
+ from ..serializers import RE_AMP
+-from ..inlinepatterns import HTML_RE
+ import re
+ import html
+ import unicodedata
+@@ -54,35 +53,14 @@ def slugify_unicode(value: str, separator: str) -> str:
+ IDCOUNT_RE = re.compile(r'^(.*)_([0-9]+)$')
+ 
+ 
+-def unique(id: str, ids: MutableSet[str], counters: dict[str, int] | None = None) -> str:
+-    """ Ensure id is unique in set of ids. Append '_1', '_2'... if not
+-
+-    `counters` is an optional cache which maps a base id to the highest `n` for which
+-    `base_1` through `base_n` are all known to be in `ids`. When the same cache is passed
+-    along with the same `ids` on every call, a repeated id skips past the suffixes which
+-    earlier calls already found to be taken rather than checking each of them again.
+-    """
+-    if id in ids or not id:
++def unique(id: str, ids: MutableSet[str]) -> str:
++    """ Ensure id is unique in set of ids. Append '_1', '_2'... if not """
++    while id in ids or not id:
+         m = IDCOUNT_RE.match(id)
+         if m:
+-            base, count = m.group(1), int(m.group(2))
++            id = '%s_%d' % (m.group(1), int(m.group(2))+1)
+         else:
+-            base, count = id, 0
+-        skip = False
+-        if counters is not None:
+-            known = counters.get(base, 0)
+-            # Only skip ahead when this id falls within the run of suffixes known to be
+-            # taken, or is the next one after it, as any later suffix may still be free.
+-            if count <= known or id == f'{base}_{known + 1}':
+-                skip = True
+-                count = max(count, known)
+-        count += 1
+-        while f'{base}_{count}' in ids:
+-            count += 1
+-        id = f'{base}_{count}'
+-        if skip:
+-            # Every suffix from `base_1` through the new id is now known to be taken.
+-            counters[base] = count
++            id = '%s_%d' % (id, 1)
+     ids.add(id)
+     return id
+ 
+@@ -130,8 +108,8 @@ def strip_tags(text: str) -> str:
+     while (start := text.find('<!--')) != -1 and (end := text.find('-->', start)) != -1:
+         text = f'{text[:start]}{text[end + 3:]}'
+ 
+-    # Use the inline HTML pattern to respect quoted attribute values.
+-    text = re.sub(HTML_RE, '', text, flags=re.DOTALL)
++    while (start := text.find('<')) != -1 and (end := text.find('>', start)) != -1:
++        text = f'{text[:start]}{text[end + 1:]}'
+ 
+     # Collapse whitespace
+     text = ' '.join(text.split())
+@@ -390,7 +368,6 @@ class TocTreeprocessor(Treeprocessor):
+         for el in doc.iter():
+             if "id" in el.attrib:
+                 used_ids.add(el.attrib["id"])
+-        id_counters: dict[str, int] = {}
+ 
+         toc_tokens = []
+         for el in doc.iter():
+@@ -400,22 +377,16 @@ class TocTreeprocessor(Treeprocessor):
+                 name = strip_tags(innerhtml)
+ 
+                 # Do not override pre-existing ids
+-                if not el.attrib.get("id"):
+-                    # The `attr_list` extension writes bare attributes with a
+-                    # value of None. A valueless id is no id at all, so a slug
+-                    # is generated for it like for any other id-less heading.
+-                    el.attrib["id"] = unique(self.slugify(html.unescape(name), self.sep), used_ids, id_counters)
++                if "id" not in el.attrib:
++                    el.attrib["id"] = unique(self.slugify(html.unescape(name), self.sep), used_ids)
+ 
+                 data_toc_label = ''
+                 if 'data-toc-label' in el.attrib:
++                    data_toc_label = run_postprocessors(unescape(el.attrib['data-toc-label']), self.md)
++                    # Overwrite name with sanitized value of `data-toc-label`.
++                    name = escape_cdata(strip_tags(data_toc_label))
+                     # Remove the data-toc-label attribute as it is no longer needed
+-                    label = el.attrib.pop('data-toc-label')
+-                    # The `attr_list` extension writes bare attributes with a value of
+-                    # None. A valueless label is treated like a missing one.
+-                    if label is not None:
+-                        data_toc_label = run_postprocessors(unescape(label), self.md)
+-                        # Overwrite name with sanitized value of `data-toc-label`.
+-                        name = escape_cdata(strip_tags(data_toc_label))
++                    del el.attrib['data-toc-label']
+ 
+                 if int(el.tag[-1]) >= self.toc_top and int(el.tag[-1]) <= self.toc_bottom:
+                     toc_tokens.append({
+diff --git a/markdown/htmlparser.py b/markdown/htmlparser.py
+index 78c9e04..fe067e7 100644
+--- a/markdown/htmlparser.py
++++ b/markdown/htmlparser.py
+@@ -158,8 +158,6 @@ class HTMLExtractor(htmlparser.HTMLParser):
+         self._cache: list[str] = []
+         self.cleandoc: list[str] = []
+         self.lineno_start_cache = [0]
+-        # The `rawdata` and position of the last failed search for a comment close.
+-        self._no_commentclose: tuple[str | None, int] = (None, 0)
+ 
+         super().reset()
+ 
+@@ -361,15 +359,8 @@ class HTMLExtractor(htmlparser.HTMLParser):
+     def parse_comment(self, i, report=True):
+         rawdata = self.rawdata
+         assert rawdata.startswith('<!--', i), 'unexpected call to parse_comment()'
+-        # If no close was found after an earlier position in the same `rawdata`, there
+-        # is none after this one either. Don't rescan the rest of the document again.
+-        searched, pos = self._no_commentclose
+-        if searched is rawdata and i + 4 >= pos:
+-            match = None
+-        else:
+-            match = commentclose.search(rawdata, i+4)
++        match = commentclose.search(rawdata, i+4)
+         if not match:
+-            self._no_commentclose = (rawdata, i + 4)
+             self.handle_data('<')
+             return i + 1
+         if report:
+diff --git a/markdown/inlinepatterns.py b/markdown/inlinepatterns.py
+index 46db28a..785585d 100644
+--- a/markdown/inlinepatterns.py
++++ b/markdown/inlinepatterns.py
+@@ -46,7 +46,6 @@ from collections import deque
+ import re
+ import xml.etree.ElementTree as etree
+ from html import entities
+-from bisect import bisect_left
+ 
+ if TYPE_CHECKING:  # pragma: no cover
+     from markdown import Markdown
+@@ -120,7 +119,7 @@ REFERENCE_RE = LINK_RE
+ IMAGE_REFERENCE_RE = IMAGE_LINK_RE
+ """ Match start of image reference (`![alt text][2]`). """
+ 
+-AUTOLINK_RE = r'<([A-Za-z][A-Za-z0-9+.-]*://[^<>]*)>'
++AUTOLINK_RE = r'<((?:[Ff]|[Hh][Tt])[Tt][Pp][Ss]?://[^<>]*)>'
+ """ Match an automatic link (`<http://www.example.com>`). """
+ 
+ AUTOMAIL_RE = r'<([^<> !]+@[^@<> ]+)>'
+@@ -414,7 +413,7 @@ class BacktickInlineProcessor(InlineProcessor):
+         self.tag = 'code'
+         """ The tag of the rendered element. """
+ 
+-    def find_code_spans(self, start: int, text: str) -> tuple[int, int | None]:
++    def find_code_spans(self, start: int, text: str) -> tuple[int, int] | None:
+         """Find code spans."""
+ 
+         last = len(text)
+@@ -425,6 +424,10 @@ class BacktickInlineProcessor(InlineProcessor):
+             max_ticks += 1
+             start += 1
+ 
++        if not max_ticks:  # pragma: no cover
++            # This is not ever expected to happen.
++            return None
++
+         longest_span = 0
+         end = 0
+ 
+@@ -450,11 +453,11 @@ class BacktickInlineProcessor(InlineProcessor):
+ 
+         # Since we didn't find an exact matching start and end,
+         # adjust start to match the largest end we could calculate.
+-        if 0 < longest_span < max_ticks:
++        if longest_span:
+             return start - (max_ticks - longest_span), end - longest_span
+ 
+         # We could not find a suitable pairing
+-        return start + max_ticks, None
++        return None
+ 
+     def handleMatch(self, m: re.Match[str], data: str) -> tuple[etree.Element | str | None, int | None, int | None]:
+         """
+@@ -469,13 +472,13 @@ class BacktickInlineProcessor(InlineProcessor):
+             return m.group(1).replace('\\\\', self.ESCAPED_BSLASH), m.start(0), m.end(0)
+ 
+         begin = m.start(0)
+-        start, end = self.find_code_spans(begin, data)
+-        if end is not None:
++        result = self.find_code_spans(begin, data)
++        if result is not None:
++            start, end = result
+             el = etree.Element(self.tag)
+             el.text = util.AtomicString(util.code_escape(data[start:end].strip()))
+-            return el, begin, end + (start - begin)
+-        # Skip over backtick group as we could find no match
+-        return None, begin, start
++            return el, begin, result[1] + (start - begin)
++        return None, None, None
+ 
+ 
+ class DoubleTagPattern(SimpleTagPattern):  # pragma: no cover
+@@ -560,30 +563,13 @@ class HtmlInlineProcessor(InlineProcessor):
+         return RE.sub(_unescape, text)
+ 
+ 
+-class EvaluatedText(str):
+-    """
+-    Text that sits between delimiter regions that were parsed together.
+-
+-    Python Markdown processes the tail of an element we return starting with the same pattern that created it
+-    and pass it back to us while we still have regions cached. All delimiters in it have already been evaluated,
+-    so this represents text we can ignore.
+-    """
+-
+-
+ class Delimiter:
+     """Delimiter."""
+ 
+     def __init__(self, token: str, tags: str, smart: bool, double: bool):
+         """Initialize."""
+ 
+-        # An unclosed delimiter.
+-        #
+-        # 0. Start position of the (remaining) run in the text.
+-        # 1. End position of the (remaining) run in the text.
+-        # 2. Whether the run is ambiguous (could be a start or an end).
+-        # 3. Original length of the run.
+-        # 4. Current length of the run.
+-        self.stack: deque[tuple[int, int, bool, int, int]] = deque()
++        self.stack: deque[tuple[int, int, bool, int]] = deque()
+         temp = tags.split(',')
+         self.tag_count = len(temp)
+         self.tags: tuple[str, str] = (temp[0], temp[1]) if self.tag_count == 2 else (temp[0], temp[0])
+@@ -654,22 +640,11 @@ class DelimiterProcessor(InlineProcessor):
+ 
+         md.delimiters = self
+         self.regions: list[tuple[int, int, int, int, tuple[str, str], int]] = []
+-        # Unpaired delimiter. The entries are the same as `Delimiter.stack`.
+-        # HTML element cache of valid regions. Each entry holds the element, the location it replaces,
+-        # and the location of the token Python Markdown will call us for once the element has been replaced.
+-        self.cache: list[tuple[etree.Element, int, int, int]] = []
+-        # The entries are the same as `Delimiter.stack`.
+-        self.stack: list[tuple[int, int, bool, int, int]] = []
+-        # Position of every delimiter token (valid or not) encountered while pairing, in ascending order.
+-        self.positions: list[int] = []
+-        # For each token and run length, how deep the last failed rule of 3 search went and the entry at that depth.
+-        self.searched: dict[tuple[str, int], tuple[int, tuple[int, int, bool, int, int]]] = {}
++        self.stack: list[tuple[int, int, bool, int]] = []
+         self.tokens: list[str] = []
+         self.delimiters: dict[str, Delimiter] = {}
+         self.cache_index = 0
+         self.cache_pos = 0
+-        # Info about the unused part of a closing delimiter run that directly follows the last returned element
+-        self.remainder: tuple[str, str] | None = None
+         self.md = md
+         # API for Markdown to pass `safe_mode` into instance
+         self.safe_mode = False
+@@ -709,18 +684,15 @@ class DelimiterProcessor(InlineProcessor):
+         for v in self.delimiters.values():
+             v.reset()
+         self.regions.clear()
+-        self.cache.clear()
+         self.stack.clear()
+-        self.positions.clear()
+-        self.searched.clear()
+         self.cache_index = 0
+         self.cache_pos = 0
+-        self.remainder = None
+ 
+     def _build_element(
+         self,
+         data: str,
+-        start: int = 0
++        start: int = 0,
++        offset: int = 0
+     ) -> tuple[etree.Element, int]:
+         """Element builder."""
+ 
+@@ -752,15 +724,15 @@ class DelimiterProcessor(InlineProcessor):
+             if idx > 1:
+                 if last.text is None:
+                     if previous[2] < r[0]:
+-                        last.text = data[previous[1]:previous[2]]
++                        last.text = data[previous[1]+offset:previous[2]+offset]
+                     else:
+-                        last.text = data[previous[1]:r[0]]
++                        last.text = data[previous[1]+offset:r[0]+offset]
+                 if last is not outer[-1] and last.tail is None:
+                     if r[0] < outer_r[-1][3]:
+-                        last.tail = EvaluatedText(data[previous[3]:r[0]])
++                        last.tail = data[previous[3]+offset:r[0]+offset]
+                     else:
+-                        last.tail = EvaluatedText(data[previous[3]:outer_r[-1][2]])
+-                        outer[-1].tail = EvaluatedText(data[outer_r[-1][3]:r[0]])
++                        last.tail = data[previous[3]+offset:outer_r[-1][2]+offset]
++                        outer[-1].tail = data[outer_r[-1][3]+offset:r[0]+offset]
+ 
+             # First element
+             if el is None:
+@@ -795,69 +767,46 @@ class DelimiterProcessor(InlineProcessor):
+         # Populate remaining elements with their text
+         while outer:
+             if last.text is None:
+-                last.text = data[previous[1]:previous[2]]
++                last.text = data[previous[1]+offset:previous[2]+offset]
+             if last.tail is None and last is not outer[-1]:
+-                last.tail = EvaluatedText(data[previous[3]:outer_r[-1][2]])
++                last.tail = data[previous[3]+offset:outer_r[-1][2]+offset]
+             last = outer.pop()
+             previous = outer_r.pop()
+ 
+         return cast('etree.Element', el), idx
+ 
+-    def build_cache(self, data: str) -> None:
++    def increment_next_position(self, start: int, count: int) -> None:
+         """
+-        Build the elements for all the regions we found.
+-
+-        Elements are built from the data as it is now, so there is nothing to recalculate when Python Markdown
+-        asks for them.
++        Increment cache position to the next location that we can initiate an insertion.
+ 
+-        While pairing, we encounter every token between the regions we found, whether it was useful or not.
+-        Python Markdown will call us for each of them, so the call after an element is replaced will be for the first
+-        token at or after the end of that element. If an element only used part of a delimiter run, the rest
+-        of the run is that token.
++        Cache position should be the first match after our current replacement.
++        This gives us an anchor to calculate the new offset after insertion.
+         """
+ 
+-        regions = self.regions
+-        index = 0
+-        position = 0
+-        while index < len(regions):
+-            el, count = self._build_element(data, index)
+-            start, end = regions[index][0], regions[index][3]
+-            if data[end:end + 1] in self.delimiters:
+-                anchor = end
+-            else:
+-                position = bisect_left(self.positions, end, position)
+-                anchor = self.positions[position] if position < len(self.positions) else end
+-            self.cache.append((el, start, end, anchor))
+-            index += count
+-
+-        regions.clear()
+-        self.positions.clear()
+-        self.cache_index = 0
+-
+-    def get_cached_result(self, pos: int | None = None) -> tuple[etree.Element, int, int]:
+-        """Get the next element from the cache."""
+-
+-        el, start, end, anchor = self.cache[self.cache_index]
+-        offset = 0 if pos is None else pos - self.cache_pos
+-        self.cache_index += 1
++        # Determine next offset
++        self.cache_index += count
++        if self.cache_index < len(self.regions):
++            self.cache_pos = self.regions[self.cache_index][0]
++            while self.stack:
++                entry = self.stack.pop(0)
++                if start < entry[0] <= self.cache_pos:
++                    self.cache_pos = entry[0]
++                    break
+ 
+-        if self.cache_index < len(self.cache):
+-            self.cache_pos = anchor
+         # Nothing left to process
+         else:
+             self.reset()
+ 
+-        return el, start + offset, end + offset
++    def get_cached_result(self, pos: int, data: str) -> tuple[etree.Element, int, int]:
++        """Get a cached result."""
+ 
+-    @staticmethod
+-    def rule_of_3(opener: int, closer: int) -> bool:
+-        """
+-        Check the "rule of 3" which prevents an open delimiter from pairing with an ambiguous one.
+-
+-        The original lengths of the delimiter must be used, not what is left of them after partial pairing.
+-        """
+-
+-        return (opener + closer) % 3 == 0 and (opener % 3 != 0 or closer % 3 != 0)
++        # Process the next region(s) in the cache
++        regions = self.regions
++        offset = pos - self.cache_pos if pos != self.cache_pos else pos - regions[self.cache_index][0]
++        start, end = regions[self.cache_index][0], regions[self.cache_index][3]
++        el, count = self._build_element(data, self.cache_index, offset)
++        self.increment_next_position(start, count)
++        return el, start + offset, end + offset
+ 
+     def get_match(self, data: str, start: int) -> re.Match[str] | None:
+         """Get match."""
+@@ -873,7 +822,6 @@ class DelimiterProcessor(InlineProcessor):
+ 
+         for i in range(start, len(data)):
+             if data[i] in self.delimiters:
+-                self.positions.append(i)
+                 d = self.delimiters[data[i]]
+                 m = d.boundary.match(data, i)
+                 if m is not None:
+@@ -886,12 +834,11 @@ class DelimiterProcessor(InlineProcessor):
+         """Add region."""
+ 
+         self.regions.append((a, b, c, d, delim.tags, size))
+-        # Unpaired delimiters inside the new region can no longer be used, drop them
+-        for other in self.delimiters.values():
+-            while other.stack:
+-                p = other.stack[-1][0]
++        for delim in self.delimiters.values():
++            while delim.stack:
++                p = delim.stack[-1][0]
+                 if max(p, a) <= min(p, d - 1):
+-                    other.stack.pop()
++                    delim.stack.pop()
+                     continue
+                 break
+ 
+@@ -902,49 +849,12 @@ class DelimiterProcessor(InlineProcessor):
+     ) -> tuple[etree.Element | None, int | None, int | None]:
+         """Parse delimiter pattern."""
+ 
+-        remainder = self.remainder
+-        self.remainder = None
+-        el, start, end = self._handle_match(m, data, remainder)
+-
+-        # If the element did not consume the entire closing delimiter run, the rest of the run directly follows
+-        # the placeholder that will replace the element. The placeholder will hide what preceded the run, which
+-        # is needed to correctly classify the rest of the run, so save it for the next match.
+-        if el is not None and end is not None and end < len(data) and data[end] == data[end - 1]:
+-            run = end - 1
+-            while run > 0 and data[run - 1] == data[end]:
+-                run -= 1
+-            if run > 0:
+-                self.remainder = (data[end], data[run - 1])
+-
+-        return el, start, end
+-
+-    def _handle_match(
+-        self,
+-        m: re.Match[str],
+-        data: str,
+-        remainder: tuple[str, str] | None
+-    ) -> tuple[etree.Element | None, int | None, int | None]:
+-        """Parse delimiter pattern."""
+-
+-        # If the cache is not empty, it is possible to receive text that we already evaluated
+-        # between found regions, ignore such text.
+-        if self.cache and isinstance(data, EvaluatedText):
+-            skip = self.delimiters[m.group(0)].bad.match(data, m.start(0))
+-            return None, m.start(0), skip.end(0) if skip else m.end(0)
+-
+         # Do we have entries we haven't returned yet?
+-        if self.cache:
+-            return self.get_cached_result(m.start(0))
++        if self.regions:
++            return self.get_cached_result(m.start(0), data)
+ 
+         # If token is not an opening, quit
+-        # If this is the rest of a closing run that was partially consumed, the placeholder directly before it can
+-        # change how the run is classified, but the run should be classified by what actually preceded it.
+-        text = data
+-        pos = m.start(0)
+-        if remainder is not None and pos and data[pos - 1] == '\x03' and data[pos] == remainder[0]:
+-            text = f'{data[:pos - 1]}{remainder[1]}{data[pos:]}'
+-
+-        m2 = self.get_match(text, pos)
++        m2 = self.get_match(data, m.start(0))
+         if m2 is None or m2.lastgroup[0] == 'e':  # type: ignore[index]
+             if m2 is None:
+                 delim = self.delimiters[m.group(0)]
+@@ -966,7 +876,7 @@ class DelimiterProcessor(InlineProcessor):
+             return None, m.start(0), m.end(0)
+ 
+         is_ambiguous = m2.lastgroup[0] != 's'  # type: ignore[index]
+-        stack.append((start, start + length, is_ambiguous, length, length))
++        stack.append((start, start + length, is_ambiguous, length))
+ 
+         # Pair tokens until the stack is empty or we can no longer find tokens.
+         while any(d.stack for d in self.delimiters.values()):
+@@ -991,30 +901,6 @@ class DelimiterProcessor(InlineProcessor):
+ 
+             last = stack[-1][-1] if stack else 0
+ 
+-            # Rule of 3: an ambiguous delimiter cannot pair with an open delimiter if the sum of the
+-            # original lengths is a multiple of 3 (unless both are multiples of 3).
+-            if (
+-                stack and is_ambiguous and current != last and
+-                self.rule_of_3(stack[-1][3], current)
+-            ):
+-                # Skip the entries an earlier search for this length already ruled out. They are unchanged
+-                # as long as the last of them is still in place, as entries are only ever appended or popped.
+-                lowest = 0
+-                key = (token, current)
+-                if key in self.searched:
+-                    depth, entry = self.searched[key]
+-                    if depth < len(stack) and stack[depth - 1] is entry:
+-                        lowest = depth
+-                for i in range(len(stack) - 2, lowest - 1, -1):
+-                    if stack[i][-1] == current and not self.rule_of_3(stack[i][3], current):
+-                        while len(stack) > i + 1:
+-                            stack.pop()
+-                        last = current
+-                        break
+-                else:
+-                    if len(stack) > 1:
+-                        self.searched[key] = (len(stack) - 1, stack[-2])
+-
+             # Find closing tokens
+             # Looking for:
+             # - `*em*`
+@@ -1027,10 +913,7 @@ class DelimiterProcessor(InlineProcessor):
+             # Avoid ambiguous tokens that could be a start or an end.
+             # Consume starts until the end token is fully consumed.
+             # If we don't consume the entire end, see if next rule consumes it.
+-            if stack and is_end and (
+-                (current > last and (not is_ambiguous or not self.rule_of_3(stack[-1][3], current))) or
+-                current == last or current >= 3
+-            ):
++            if stack and is_end and ((not is_ambiguous and current > last) or current == last or current >= 3):
+                 is_start = False
+ 
+                 # Consume previous points until the delimiter is consumed
+@@ -1046,7 +929,7 @@ class DelimiterProcessor(InlineProcessor):
+                     new = 0
+                     if size < delimiter[-1] and (not delim.double or (delimiter[-1] - size) != 1):
+                         new = delimiter[-1] - size
+-                        stack.append((delimiter[0], delimiter[1] - size, delimiter[2], delimiter[3], new))
++                        stack.append((delimiter[0], delimiter[1] - size, delimiter[2], new))
+ 
+                     if not stack:
+                         if any(d.stack for d in self.delimiters.values() if d is not delim):
+@@ -1059,7 +942,7 @@ class DelimiterProcessor(InlineProcessor):
+ 
+                 # Should remainder be treated as a new start?
+                 if original >= 3 and current and is_ambiguous:
+-                    delim.stack.append((m2.start(0) + (original - current), end, False, original, current))
++                    delim.stack.append((m2.start(0) + (original - current), end, False, current))
+                     is_end = False
+ 
+                 # Do we still have more to consume?
+@@ -1096,7 +979,7 @@ class DelimiterProcessor(InlineProcessor):
+                     last -= size
+                     de -= size
+                 if last and (not delim.double or last > 1):
+-                    stack.append((ds, de, False,  delimiter[3], last))
++                    stack.append((ds, de, False, last))
+ 
+             # Find opening tokens
+             # Looking for:
+@@ -1104,7 +987,7 @@ class DelimiterProcessor(InlineProcessor):
+             # - `**strong ...*`
+             # - `***em ...*`
+             if is_start and (not delim.double or current != 1):
+-                stack.append((start, end, is_ambiguous, current, current))
++                stack.append((start, end, is_ambiguous, current))
+ 
+         # Combine the stacks and order them
+         for delim in self.delimiters.values():
+@@ -1115,8 +998,10 @@ class DelimiterProcessor(InlineProcessor):
+         if self.regions:
+             # Regions may be out of order.
+             self.regions.sort(key=lambda x: x[0])
+-            self.build_cache(data)
+-            return self.get_cached_result()
++            start, end = self.regions[0][0], self.regions[0][3]
++            el, count = self._build_element(data)
++            self.increment_next_position(start, count)
++            return el, start, end
+ 
+         # We failed to pair any valid start/end delimiters, avoid the parsed range next pass.
+         start = m.start(0)
+@@ -1130,12 +1015,6 @@ class LinkInlineProcessor(InlineProcessor):
+     RE_LINK = re.compile(r'''\(\s*(?:(<[^<>]*>)\s*(?:('[^']*'|"[^"]*")\s*)?\))?''', re.DOTALL | re.UNICODE)
+     RE_TITLE_CLEAN = re.compile(r'\s')
+ 
+-    def __init__(self, pattern: str, md: Markdown | None = None):
+-        super().__init__(pattern, md)
+-        # The text `getText` last saw and the closing bracket for each index of it.
+-        self._bracket_data: str | None = None
+-        self._bracket_ends: list[int | None] = []
+-
+     def handleMatch(self, m: re.Match[str], data: str) -> tuple[etree.Element | None, int | None, int | None]:
+         """ Return an `a` [`Element`][xml.etree.ElementTree.Element] or `(None, None, None)`. """
+         text, index, handled = self.getText(data, m.end(0))
+@@ -1278,38 +1157,19 @@ class LinkInlineProcessor(InlineProcessor):
+         resolving nested square brackets.
+ 
+         """
+-        # Scanning forward from every `[` is quadratic when the brackets do not
+-        # close, so find the closing bracket for every index of `data` at once.
+-        if self._bracket_data is not data:
+-            self._bracket_data = data
+-            self._bracket_ends = self._findBracketEnds(data)
+-        end = self._bracket_ends[index]
+-        if end is None:
+-            return data[index:], len(data), False
+-        return data[index:end - 1], end, True
+-
+-    @staticmethod
+-    def _findBracketEnds(data: str) -> list[int | None]:
+-        """
+-        For each index of `data`, return the index just past the `]` which closes an
+-        opening bracket before that index, or `None` if the bracket never closes.
+-
+-        """
+-        ends: list[int | None] = [None] * (len(data) + 1)
+-        depth = 0
+-        # `stack` holds the indexes still waiting for a closing bracket. The bracket
+-        # depth before each one is strictly increasing from bottom to top.
+-        stack: list[tuple[int, int]] = []
+-        for pos in range(len(data) + 1):
+-            while stack and depth < stack[-1][1]:
+-                ends[stack.pop()[0]] = pos
+-            stack.append((pos, depth))
+-            if pos < len(data):
+-                if data[pos] == '[':
+-                    depth += 1
+-                elif data[pos] == ']':
+-                    depth -= 1
+-        return ends
++        bracket_count = 1
++        text = []
++        for pos in range(index, len(data)):
++            c = data[pos]
++            if c == ']':
++                bracket_count -= 1
++            elif c == '[':
++                bracket_count += 1
++            index += 1
++            if bracket_count == 0:
++                break
++            text.append(c)
++        return ''.join(text), index, bracket_count == 0
+ 
+ 
+ class ImageInlineProcessor(LinkInlineProcessor):
+diff --git a/markdown/serializers.py b/markdown/serializers.py
+index 69f031c..255092b 100644
+--- a/markdown/serializers.py
++++ b/markdown/serializers.py
+@@ -55,27 +55,6 @@ __all__ = ['to_html_string', 'to_xhtml_string']
+ 
+ RE_AMP = re.compile(r'&(?!(?:\#[0-9]+|\#x[0-9a-f]+|[0-9a-z]+);)', re.I)
+ 
+-# Known boolean attributes, whose presence alone carries the meaning and
+-# which may therefore be rendered in the minimized (valueless) form. The
+-# list of recognized attributes differs per output format: `xhtml` only
+-# recognizes the attributes declared boolean by the XHTML 1.0 spec, while
+-# `html` recognizes the boolean attributes of the HTML spec. Note that
+-# `download` is deliberately absent from both lists: it is only boolean
+-# when no value is assigned and a value changes its meaning.
+-BOOLEAN_ATTRIBUTES: dict[str, frozenset[str]] = {
+-    'html': frozenset([
+-        'allowfullscreen', 'async', 'autofocus', 'autoplay', 'checked',
+-        'controls', 'default', 'defer', 'disabled', 'formnovalidate',
+-        'hidden', 'inert', 'ismap', 'itemscope', 'loop', 'multiple', 'muted',
+-        'nomodule', 'novalidate', 'open', 'playsinline', 'readonly',
+-        'required', 'reversed', 'selected',
+-    ]),
+-    'xhtml': frozenset([
+-        'checked', 'compact', 'declare', 'defer', 'disabled', 'ismap',
+-        'multiple', 'noresize', 'noshade', 'nowrap', 'readonly', 'selected',
+-    ]),
+-}
+-
+ 
+ def _raise_serialization_error(text: str) -> NoReturn:  # pragma: no cover
+     raise TypeError(
+@@ -183,17 +162,13 @@ def _serialize_html(write: Callable[[str], None], elem: Element, format: Literal
+                     if isinstance(v, QName):
+                         # Assume a text only `QName`
+                         v = v.text
+-                    if v is None:
+-                        # A valueless attribute is preserved exactly as it
+-                        # was provided: render the bare attribute name.
+-                        write(f" {k}")
+                     else:
+                         v = _escape_attrib_html(v)
+-                        if k == v and format == 'html' and k in BOOLEAN_ATTRIBUTES['html']:
+-                            # handle boolean attributes
+-                            write(f" {v}")
+-                        else:
+-                            write(f' {k}="{v}"')
++                    if k == v and format == 'html':
++                        # handle boolean attributes
++                        write(f" {v}")
++                    else:
++                        write(f' {k}="{v}"')
+             if namespace_uri:
+                 write(f' xmlns="{_escape_attrib(namespace_uri)}"')
+             if format == "xhtml" and tag.lower() in HTML_EMPTY:
+diff --git a/markdown/treeprocessors.py b/markdown/treeprocessors.py
+index 4fdf3c8..7ab61e8 100644
+--- a/markdown/treeprocessors.py
++++ b/markdown/treeprocessors.py
+@@ -484,7 +484,4 @@ class UnescapeTreeprocessor(Treeprocessor):
+                 elem.tail = self.unescape(elem.tail)
+             # Unescape attribute values
+             for key, value in elem.items():
+-                if value is not None:
+-                    # A value of `None` is a valueless attribute, which
+-                    # has nothing to unescape.
+-                    elem.set(key, self.unescape(value))
++                elem.set(key, self.unescape(value))
+diff --git a/tests/test_syntax/blocks/test_headers.py b/tests/test_syntax/blocks/test_headers.py
+index fe865e6..b1992ad 100644
+--- a/tests/test_syntax/blocks/test_headers.py
++++ b/tests/test_syntax/blocks/test_headers.py
+@@ -161,17 +161,6 @@ class TestSetextHeaders(TestCase):
+             )
+         )
+ 
+-    def test_many_setext_headers_in_one_block(self):
+-        """
+-        Each header returns the rest of the block to be parsed again, so testing
+-        the rest of the block for other kinds of headers should not rescan it.
+-        """
+-        count = 2000
+-        self.assertMarkdownRenders(
+-            'Header\n------\n' * count,
+-            '<h2>Header</h2>\n' * (count - 1) + '<h2>Header</h2>'
+-        )
+-
+     @unittest.skip('This is broken in Python-Markdown')
+     def test_p_followed_by_setext_h1(self):
+         self.assertMarkdownRenders(
+@@ -790,15 +779,3 @@ class TestHashHeaders(TestCase):
+                 """
+             )
+         )
+-
+-    def test_long_run_of_hashes_not_at_end(self):
+-        """
+-        A long run of hashes followed by more text on the same line is part of
+-        the header text and should not be scanned once per hash when looking
+-        for the closing hashes.
+-        """
+-        hashes = '#' * 20000
+-        self.assertMarkdownRenders(
+-            '# ' + hashes + 'x',
+-            '<h1>' + hashes + 'x</h1>'
+-        )
+diff --git a/tests/test_syntax/blocks/test_html_blocks.py b/tests/test_syntax/blocks/test_html_blocks.py
+index ced51e0..e68f6d7 100644
+--- a/tests/test_syntax/blocks/test_html_blocks.py
++++ b/tests/test_syntax/blocks/test_html_blocks.py
+@@ -1860,13 +1860,6 @@ class TestHTMLBlocks(TestCase):
+             '<p>&lt;!-- and &lt;!--</p>'
+         )
+ 
+-    def test_many_unclosed_comments(self):
+-        """Test that each unclosed comment does not rescan the rest of the document."""
+-        self.assertMarkdownRenders(
+-            '<!--' * 50000,
+-            '<p>' + '&lt;!--' * 50000 + '</p>'
+-        )
+-
+     def test_no_hang_issue_1586(self):
+         """Test no hang condition for issue #1586."""
+ 
+diff --git a/tests/test_syntax/blocks/test_list_nesting.py b/tests/test_syntax/blocks/test_list_nesting.py
+deleted file mode 100644
+index fc9bfe5..0000000
+--- a/tests/test_syntax/blocks/test_list_nesting.py
++++ /dev/null
+@@ -1,82 +0,0 @@
+-"""
+-Python Markdown
+-
+-A Python implementation of John Gruber's Markdown.
+-
+-Documentation: https://python-markdown.github.io/
+-GitHub: https://github.com/Python-Markdown/markdown/
+-PyPI: https://pypi.org/project/Markdown/
+-
+-Started by Manfred Stienstra (http://www.dwerg.net/).
+-Maintained for a few years by Yuri Takhteyev (http://www.freewisdom.org).
+-Currently maintained by Waylan Limberg (https://github.com/waylan),
+-Dmitry Shachnev (https://github.com/mitya57) and Isaac Muse (https://github.com/facelessuser).
+-
+-Copyright 2007-2023 The Python Markdown Project (v. 1.7 and later)
+-Copyright 2004, 2005, 2006 Yuri Takhteyev (v. 0.2-1.6b)
+-Copyright 2004 Manfred Stienstra (the original version)
+-
+-License: BSD (see LICENSE.md for details).
+-"""
+-
+-import markdown
+-from markdown.test_tools import TestCase, recursionlimit
+-
+-
+-class TestListNestingLimit(TestCase):
+-
+-    # A list calls `parseBlocks` once per level of nesting, so the nesting
+-    # has to stop short of the interpreter's limit. The remaining markers are kept as
+-    # text, the same way a blockquote keeps its markers (see `TestBlockquoteBlocks`).
+-
+-    def test_nesting_stops_short_of_the_recursion_limit(self):
+-        # Ten levels of markers is more than the limit below allows to nest.
+-        with recursionlimit(120):
+-            result = markdown.markdown('- ' * 10 + 'x')
+-
+-        self.assertLess(result.count('<ul>'), 10)
+-        self.assertIn('- ', result)
+-
+-    def test_deeply_nested_list_does_not_raise(self):
+-        # Around 1 KB of input, which raised `RecursionError` before the limit was applied.
+-        result = markdown.markdown('- ' * 500 + 'x')
+-
+-        self.assertLess(result.count('<ul>'), 500)
+-        self.assertIn('x', result)
+-
+-    def test_deeply_nested_ordered_list_does_not_raise(self):
+-        result = markdown.markdown('1. ' * 500 + 'x')
+-
+-        self.assertLess(result.count('<ol>'), 500)
+-        self.assertIn('x', result)
+-
+-    def test_deeply_indented_list_does_not_raise(self):
+-        source = ''.join('  ' * i + '- x\n' for i in range(600))
+-        result = markdown.markdown(source)
+-
+-        self.assertLess(result.count('<ul>'), 600)
+-        self.assertEqual(result.count('x'), 600)
+-
+-    def test_nesting_below_the_limit_is_unchanged(self):
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                """
+-                - x
+-                    - y
+-                        - z
+-                """
+-            ),
+-            self.dedent(
+-                """
+-                <ul>
+-                <li>x<ul>
+-                <li>y<ul>
+-                <li>z</li>
+-                </ul>
+-                </li>
+-                </ul>
+-                </li>
+-                </ul>
+-                """
+-            )
+-        )
+diff --git a/tests/test_syntax/blocks/test_reference_links.py b/tests/test_syntax/blocks/test_reference_links.py
+index ccdeec5..8bd6752 100644
+--- a/tests/test_syntax/blocks/test_reference_links.py
++++ b/tests/test_syntax/blocks/test_reference_links.py
+@@ -30,18 +30,6 @@ class TestReferenceLinks(TestCase):
+             '<p><a href="http://example.com">Text</a></p>'
+         )
+ 
+-    def test_reference_link_with_caret_id(self):
+-        """A `^`-leading id is still a link reference without extensions.
+-
+-        The `footnotes` extension (see #1681) stops treating such ids as
+-        link references while it is loaded, but the core must keep
+-        working as normal on its own.
+-        """
+-        self.assertMarkdownRenders(
+-            '[Text][^a]\n\n[^a]: http://example.com',
+-            '<p><a href="http://example.com">Text</a></p>'
+-        )
+-
+     def test_reference_link_split_across_lines(self):
+         self.assertMarkdownRenders(
+             '[Text][id]\n\n[id]:\nhttp://example.com',
+@@ -72,154 +60,3 @@ class TestReferenceLinks(TestCase):
+         self.assertMarkdownRenders(
+             text, f'<p>{text}</p>', expected_attrs={'references': {}}
+         )
+-
+-    def test_reference_definitions_before_setext_underline(self):
+-        """
+-        A setext underline after consecutive reference definitions is a paragraph,
+-        and does not turn the last definition into a header.
+-        """
+-        self.assertMarkdownRenders(
+-            '[a]: http://example.com/a\n[b]: http://example.com/b\n===',
+-            '<p>===</p>',
+-            expected_attrs={
+-                'references': {'a': ('http://example.com/a', None), 'b': ('http://example.com/b', None)}
+-            }
+-        )
+-
+-    def test_reference_definitions_before_split_definition(self):
+-        """
+-        A definition split across lines after other definitions is left for the
+-        next pass, so a horizontal rule on its second line is not taken as the link.
+-        """
+-        self.assertMarkdownRenders(
+-            '[a]: http://example.com/a\n[b]:\n***',
+-            '<p>[b]:</p>\n<hr />',
+-            expected_attrs={'references': {'a': ('http://example.com/a', None)}}
+-        )
+-
+-    def test_reference_definitions_before_definition_split_across_lines(self):
+-        self.assertMarkdownRenders(
+-            '[a]: http://example.com/a\n[b]:\nhttp://example.com/b',
+-            '',
+-            expected_attrs={
+-                'references': {'a': ('http://example.com/a', None), 'b': ('http://example.com/b', None)}
+-            }
+-        )
+-
+-    def test_reference_definitions_title_on_own_line(self):
+-        self.assertMarkdownRenders(
+-            '[a]: http://example.com/a\n[b]: http://example.com/b\n"Title"',
+-            '',
+-            expected_attrs={
+-                'references': {'a': ('http://example.com/a', None), 'b': ('http://example.com/b', 'Title')}
+-            }
+-        )
+-
+-    def test_reference_definitions_before_paragraph(self):
+-        self.assertMarkdownRenders(
+-            '[a]: http://example.com/a\n[b]: http://example.com/b\nSome text',
+-            '<p>Some text</p>',
+-            expected_attrs={
+-                'references': {'a': ('http://example.com/a', None), 'b': ('http://example.com/b', None)}
+-            }
+-        )
+-
+-    def test_paragraph_before_reference_definitions(self):
+-        self.assertMarkdownRenders(
+-            'Some text\n[a]: http://example.com/a\n[b]: http://example.com/b',
+-            '<p>Some text</p>',
+-            expected_attrs={
+-                'references': {'a': ('http://example.com/a', None), 'b': ('http://example.com/b', None)}
+-            }
+-        )
+-
+-    def test_reference_definitions_separated_by_paragraph(self):
+-        self.assertMarkdownRenders(
+-            '[a]: http://example.com/a\nSome text\n[b]: http://example.com/b',
+-            '<p>Some text</p>',
+-            expected_attrs={
+-                'references': {'a': ('http://example.com/a', None), 'b': ('http://example.com/b', None)}
+-            }
+-        )
+-
+-    def test_indented_reference_definitions(self):
+-        self.assertMarkdownRenders(
+-            '[a]: http://example.com/a\n   [b]: http://example.com/b',
+-            '',
+-            expected_attrs={
+-                'references': {'a': ('http://example.com/a', None), 'b': ('http://example.com/b', None)}
+-            }
+-        )
+-
+-    def test_indented_reference_definitions_short_tab_length(self):
+-        """
+-        A definition indented by `tab_length` spaces directly after another
+-        definition is a definition, not an indented code block.
+-        """
+-        self.assertMarkdownRenders(
+-            '[a]: http://example.com/a\n  [b]: http://example.com/b',
+-            '',
+-            expected_attrs={
+-                'references': {'a': ('http://example.com/a', None), 'b': ('http://example.com/b', None)}
+-            },
+-            tab_length=2
+-        )
+-
+-    def test_duplicate_reference_definitions(self):
+-        self.assertMarkdownRenders(
+-            '[a]: http://example.com/a\n[a]: http://example.com/b',
+-            '',
+-            expected_attrs={'references': {'a': ('http://example.com/b', None)}}
+-        )
+-
+-    def test_reference_definitions_before_hash_header(self):
+-        self.assertMarkdownRenders(
+-            '[a]: http://example.com/a\n[b]: http://example.com/b\n# Header',
+-            '<h1>Header</h1>',
+-            expected_attrs={
+-                'references': {'a': ('http://example.com/a', None), 'b': ('http://example.com/b', None)}
+-            }
+-        )
+-
+-    def test_reference_definitions_before_hr(self):
+-        self.assertMarkdownRenders(
+-            '[a]: http://example.com/a\n[b]: http://example.com/b\n***',
+-            '<hr />',
+-            expected_attrs={
+-                'references': {'a': ('http://example.com/a', None), 'b': ('http://example.com/b', None)}
+-            }
+-        )
+-
+-    def test_reference_definitions_before_blockquote(self):
+-        self.assertMarkdownRenders(
+-            '[a]: http://example.com/a\n[b]: http://example.com/b\n> quote',
+-            '<blockquote>\n<p>quote</p>\n</blockquote>',
+-            expected_attrs={
+-                'references': {'a': ('http://example.com/a', None), 'b': ('http://example.com/b', None)}
+-            }
+-        )
+-
+-    def test_reference_definitions_before_code_block(self):
+-        self.assertMarkdownRenders(
+-            '[a]: http://example.com/a\n[b]: http://example.com/b\n    code',
+-            '<pre><code>code\n</code></pre>',
+-            expected_attrs={
+-                'references': {'a': ('http://example.com/a', None), 'b': ('http://example.com/b', None)}
+-            }
+-        )
+-
+-    def test_many_reference_definitions(self):
+-        """
+-        Consecutive reference definitions should be consumed together rather
+-        than returning the remainder of the block to be parsed once per
+-        definition.
+-        """
+-        count = 10000
+-        text = ''.join(f'[id{i}]: http://example.com/{i}\n' for i in range(count))
+-        self.assertMarkdownRenders(
+-            text,
+-            '',
+-            expected_attrs={
+-                'references': {f'id{i}': (f'http://example.com/{i}', None) for i in range(count)}
+-            }
+-        )
+diff --git a/tests/test_syntax/extensions/test_abbr.py b/tests/test_syntax/extensions/test_abbr.py
+index cdcedae..6654d91 100644
+--- a/tests/test_syntax/extensions/test_abbr.py
++++ b/tests/test_syntax/extensions/test_abbr.py
+@@ -178,14 +178,6 @@ class TestAbbr(TestCase):
+             extensions=[AbbrExtension(glossary=glossary)]
+         )
+ 
+-    def test_abbr_glossary_empty_definition(self):
+-        self.assertMarkdownRenders(
+-            'HTML W3C HTML *word* HTML W3C HTML',
+-            '<p>HTML <abbr title="World Wide Web Consortium">W3C</abbr> HTML '
+-            '<em>word</em> HTML <abbr title="World Wide Web Consortium">W3C</abbr> HTML</p>',
+-            extensions=[AbbrExtension(glossary={'HTML': '', 'W3C': 'World Wide Web Consortium'})]
+-        )
+-
+     def test_abbr_glossary_2(self):
+ 
+         glossary = {
+@@ -499,35 +491,6 @@ class TestAbbr(TestCase):
+             )
+         )
+ 
+-    def test_abbr_after_bracket_line(self):
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                """
+-                *[sic]* marks a quoted error.
+-                *[HTML]: Hyper Text Markup Language
+-
+-                HTML
+-                """
+-            ),
+-            self.dedent(
+-                """
+-                <p><em>[sic]</em> marks a quoted error.</p>
+-                <p><abbr title="Hyper Text Markup Language">HTML</abbr></p>
+-                """
+-            )
+-        )
+-
+-    def test_abbr_many_bracket_lines(self):
+-        """
+-        Lines which start with `*[` but are not definitions should each be
+-        checked on their own line rather than to the end of the block.
+-        """
+-        count = 20000
+-        self.assertMarkdownRenders(
+-            '*[a]\n' * count,
+-            '<p>' + '*[a]\n' * (count - 1) + '*[a]</p>'
+-        )
+-
+     def test_abbr_with_attr_list(self):
+         self.assertMarkdownRenders(
+             self.dedent(
+diff --git a/tests/test_syntax/extensions/test_admonition.py b/tests/test_syntax/extensions/test_admonition.py
+index 19fb0eb..268633d 100644
+--- a/tests/test_syntax/extensions/test_admonition.py
++++ b/tests/test_syntax/extensions/test_admonition.py
+@@ -263,15 +263,3 @@ class TestAdmonition(TestCase):
+             ),
+             extensions=['admonition']
+         )
+-
+-    def test_many_lines_in_one_block(self):
+-        """
+-        Each header returns the rest of the block to be parsed again, so testing
+-        the rest of the block for an admonition should not rescan it.
+-        """
+-        count = 3000
+-        self.assertMarkdownRenders(
+-            '# Header\n' * count,
+-            '<h1>Header</h1>\n' * (count - 1) + '<h1>Header</h1>',
+-            extensions=['admonition']
+-        )
+diff --git a/tests/test_syntax/extensions/test_attr_list.py b/tests/test_syntax/extensions/test_attr_list.py
+index 73c7796..1a0ae12 100644
+--- a/tests/test_syntax/extensions/test_attr_list.py
++++ b/tests/test_syntax/extensions/test_attr_list.py
+@@ -78,18 +78,6 @@ class TestAttrList(TestCase):
+             '<h1 id="*Foo*"><code>*Foo*</code></h1>'
+         )
+ 
+-    def test_unclosed_curly_with_long_run_of_spaces(self):
+-        """
+-        An unclosed attribute list followed by a long run of spaces should be
+-        left as plain text, no matter how many trailing spaces there are.
+-
+-        The content and the trailing spaces both match the same part of the
+-        pattern, so without care the regex backtracks over every way of
+-        splitting the spaces while failing to find the closing brace.
+-        """
+-        text = 'foo\n{a' + (' ' * 50000)
+-        self.assertMarkdownRenders(text, f'<p>{text}</p>')
+-
+     def test_table_td(self):
+         self.assertMarkdownRenders(
+             self.dedent(
+@@ -133,171 +121,3 @@ class TestAttrList(TestCase):
+             ),
+             extensions=['attr_list', 'tables']
+         )
+-
+-
+-class TestAttrListValuelessAttributes(TestCase):
+-    """ Valueless (boolean-style) attributes are preserved as provided.
+-
+-    Only known boolean attributes keep the historic `key="key"`
+-    representation, and the list of known attributes differs per
+-    output format. See issue #1501.
+-    """
+-
+-    maxDiff = None
+-    default_kwargs = {'extensions': ['attr_list']}
+-
+-    def test_valueless_non_boolean_preserved_xhtml(self):
+-        self.assertMarkdownRenders(
+-            '[download](file.txt){download}',
+-            '<p><a download href="file.txt">download</a></p>'
+-        )
+-
+-    def test_valueless_non_boolean_preserved_html(self):
+-        self.assertMarkdownRenders(
+-            '[download](file.txt){download}',
+-            '<p><a download href="file.txt">download</a></p>',
+-            output_format='html'
+-        )
+-
+-    def test_valueless_non_boolean_consistent_across_formats(self):
+-        # Previously `xhtml` rendered `download="download"` (which gives the
+-        # downloaded file a default name) while `html` rendered bare
+-        # `download` (which does not): the same source changed meaning with
+-        # the output format.
+-        for output_format in ['xhtml', 'html']:
+-            self.assertMarkdownRenders(
+-                '[download](file.txt){download}',
+-                '<p><a download href="file.txt">download</a></p>',
+-                output_format=output_format
+-            )
+-
+-    def test_explicit_value_equal_to_name_preserved(self):
+-        # An explicitly assigned value must not be dropped, even when it is
+-        # equal to the attribute name and the attribute is not boolean.
+-        for output_format in ['xhtml', 'html']:
+-            self.assertMarkdownRenders(
+-                '[download](file.txt){download="download"}',
+-                '<p><a download="download" href="file.txt">download</a></p>',
+-                output_format=output_format
+-            )
+-
+-    def test_known_boolean_attribute_xhtml(self):
+-        self.assertMarkdownRenders(
+-            '[x](y){checked}',
+-            '<p><a checked="checked" href="y">x</a></p>'
+-        )
+-
+-    def test_known_boolean_attribute_html(self):
+-        self.assertMarkdownRenders(
+-            '[x](y){checked}',
+-            '<p><a checked href="y">x</a></p>',
+-            output_format='html'
+-        )
+-
+-    def test_xhtml_only_boolean_attribute(self):
+-        # `compact` is a boolean attribute in XHTML 1.0 but not in HTML.
+-        self.assertMarkdownRenders(
+-            '# Heading {compact}',
+-            '<h1 compact="compact">Heading</h1>'
+-        )
+-        self.assertMarkdownRenders(
+-            '# Heading {compact}',
+-            '<h1 compact>Heading</h1>',
+-            output_format='html'
+-        )
+-
+-    def test_html_only_boolean_attribute(self):
+-        # `open` is a boolean attribute in HTML but not in XHTML 1.0. It
+-        # renders bare in both formats: in HTML as a known boolean, and in
+-        # XHTML as a valueless attribute preserved as provided.
+-        for output_format in ['xhtml', 'html']:
+-            self.assertMarkdownRenders(
+-                '[x](y){open}',
+-                '<p><a href="y" open>x</a></p>',
+-                output_format=output_format
+-            )
+-
+-    def test_generic_valueless_attribute(self):
+-        for output_format in ['xhtml', 'html']:
+-            self.assertMarkdownRenders(
+-                '[x](y){foo}',
+-                '<p><a foo href="y">x</a></p>',
+-                output_format=output_format
+-            )
+-
+-    def test_valueless_attribute_on_block_element(self):
+-        self.assertMarkdownRenders(
+-            '# Heading {download}',
+-            '<h1 download>Heading</h1>'
+-        )
+-
+-    def test_get_attrs_and_remainder_marks_valueless_as_none(self):
+-        from markdown.extensions.attr_list import get_attrs_and_remainder
+-        attrs, remainder = get_attrs_and_remainder('download checked key=value .cls #the-id')
+-        self.assertEqual(remainder, '')
+-        self.assertIn(('download', None), attrs)
+-        self.assertIn(('checked', None), attrs)
+-        self.assertIn(['key', 'value'], attrs)
+-        self.assertIn(('.', 'cls'), attrs)
+-        self.assertIn(('id', 'the-id'), attrs)
+-
+-    def test_serializer_renders_none_value_as_bare_name(self):
+-        import xml.etree.ElementTree as etree
+-
+-        from markdown.serializers import to_html_string, to_xhtml_string
+-
+-        elem = etree.Element('a')
+-        elem.set('download', None)
+-        elem.set('checked', 'checked')
+-        elem.set('href', 'file.txt')
+-        elem.text = 'x'
+-        self.assertEqual(
+-            to_html_string(elem),
+-            '<a checked download href="file.txt">x</a>'
+-        )
+-        self.assertEqual(
+-            to_xhtml_string(elem),
+-            '<a checked="checked" download href="file.txt">x</a>'
+-        )
+-
+-    def test_serializer_preserves_explicit_value_equal_to_name(self):
+-        import xml.etree.ElementTree as etree
+-
+-        from markdown.serializers import to_html_string, to_xhtml_string
+-
+-        elem = etree.Element('a')
+-        elem.set('download', 'download')
+-        elem.text = 'x'
+-        self.assertEqual(to_html_string(elem), '<a download="download">x</a>')
+-        self.assertEqual(to_xhtml_string(elem), '<a download="download">x</a>')
+-
+-    def test_fenced_code_valueless_word(self):
+-        # `fenced_code` shares the attribute parser: a valueless word
+-        # keeps its historic treatment there (key used as its own value).
+-        self.assertMarkdownRenders(
+-            '``` { .python linenos }\nx = 1\n```',
+-            '<pre><code class="language-python" linenos="linenos">x = 1\n</code></pre>',
+-            extensions=['fenced_code', 'attr_list']
+-        )
+-
+-    # The next three tests were moved here from the legacy fixture tests
+-    # in `tests/extensions/attr_list.txt` because their expected output
+-    # changed with the preservation of valueless attributes.
+-
+-    def test_valueless_attribute_among_valued_attributes(self):
+-        self.assertMarkdownRenders(
+-            "And now some random attributes.\n{:foo bar='b az' baz=\"blah blah\" title=\"I wasn't kidding!\" }",
+-            '<p bar="b az" baz="blah blah" foo title="I wasn\'t kidding!">And now some random attributes.</p>'
+-        )
+-
+-    def test_bad_syntax_header_with_valueless_attribute(self):
+-        self.assertMarkdownRenders(
+-            '### Bad Syntax { {: #hash5 }',
+-            '<h3 _: id="hash5">Bad Syntax</h3>'
+-        )
+-
+-    def test_key_without_value(self):
+-        self.assertMarkdownRenders(
+-            'Key without *value*{ foo= }',
+-            '<p>Key without <em foo>value</em></p>'
+-        )
+diff --git a/tests/test_syntax/extensions/test_code_hilite.py b/tests/test_syntax/extensions/test_code_hilite.py
+index da65b2b..7ed6aeb 100644
+--- a/tests/test_syntax/extensions/test_code_hilite.py
++++ b/tests/test_syntax/extensions/test_code_hilite.py
+@@ -140,13 +140,6 @@ class TestCodeHiliteClass(TestCase):
+         )
+         self.assertOutputEquals('<?php print("Hello World"); ?>', expected, lang='php', use_pygments=False)
+ 
+-    def test_codehilite_lang_escaped(self):
+-        expected = (
+-            '<pre class="codehilite"><code class="language-&quot;&gt;&lt;script&gt;">text\n'
+-            '</code></pre>'
+-        )
+-        self.assertOutputEquals('text', expected, lang='"><script>', use_pygments=False)
+-
+     def test_codehilite_lang_prefix_empty(self):
+         expected = (
+             '<pre class="codehilite"><code class="php">&lt;?php print(&quot;Hello World&quot;); ?&gt;\n'
+diff --git a/tests/test_syntax/extensions/test_def_list.py b/tests/test_syntax/extensions/test_def_list.py
+index dc8a048..8273410 100644
+--- a/tests/test_syntax/extensions/test_def_list.py
++++ b/tests/test_syntax/extensions/test_def_list.py
+@@ -19,8 +19,7 @@ Copyright 2004 Manfred Stienstra (the original version)
+ License: BSD (see LICENSE.md for details).
+ """
+ 
+-import markdown
+-from markdown.test_tools import TestCase, recursionlimit
++from markdown.test_tools import TestCase
+ 
+ 
+ class TestDefList(TestCase):
+@@ -322,46 +321,3 @@ class TestDefList(TestCase):
+             ),
+             extensions=['def_list', 'admonition']
+         )
+-
+-
+-class TestDefListNestingLimit(TestCase):
+-
+-    # A definition calls `parseBlocks` on its content, which can contain
+-    # further definitions, so the nesting has to stop short of the
+-    # interpreter's limit. The remaining markers are kept as text, the same
+-    # way a blockquote or a list keeps its markers.
+-
+-    def test_nesting_stops_short_of_the_recursion_limit(self):
+-        # Ten levels of definitions is more than the limit below allows to nest.
+-        with recursionlimit(120):
+-            result = markdown.markdown('term\n: definition\n' * 10, extensions=['def_list'])
+-
+-        self.assertLess(result.count('<dl>'), 10)
+-        self.assertIn('term', result)
+-
+-    def test_deeply_nested_definitions_do_not_raise(self):
+-        # Around 5 KB of input, which raised `RecursionError` before the limit was applied.
+-        result = markdown.markdown('term\n: definition\n' * 600, extensions=['def_list'])
+-
+-        self.assertIn('<dl>', result)
+-        self.assertIn('term', result)
+-
+-    def test_shallow_definition_nesting_still_nests(self):
+-        self.assertMarkdownRenders(
+-            'term\n: definition\nterm2\n: definition2',
+-            self.dedent(
+-                """
+-                <dl>
+-                <dt>term</dt>
+-                <dd>
+-                <dl>
+-                <dt>definition</dt>
+-                <dt>term2</dt>
+-                <dd>definition2</dd>
+-                </dl>
+-                </dd>
+-                </dl>
+-                """
+-            ),
+-            extensions=['def_list']
+-        )
+diff --git a/tests/test_syntax/extensions/test_fenced_code.py b/tests/test_syntax/extensions/test_fenced_code.py
+index 6cbbef6..aa58bbf 100644
+--- a/tests/test_syntax/extensions/test_fenced_code.py
++++ b/tests/test_syntax/extensions/test_fenced_code.py
+@@ -304,25 +304,6 @@ class TestFencedCode(TestCase):
+             extensions=['fenced_code', 'attr_list']
+         )
+ 
+-    def testFencedCodeAttrNameSanitizedNoCodehiliteWithAttrList(self):
+-        # An attribute name is sanitized so it cannot break out of the `code` tag (see #1663).
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                '''
+-                ``` { .python x><svg/onload=alert(1) }
+-                # Some python code
+-                ```
+-                '''
+-            ),
+-            self.dedent(
+-                '''
+-                <pre><code class="language-python" x_svg_onload="alert(1)"># Some python code
+-                </code></pre>
+-                '''
+-            ),
+-            extensions=['fenced_code', 'attr_list']
+-        )
+-
+     def testFencedLanguagePygmentsDisabledInAttrNoCodehiliteWithAttrList(self):
+         self.assertMarkdownRenders(
+             self.dedent(
+@@ -455,204 +436,6 @@ class TestFencedCode(TestCase):
+             extensions=['fenced_code', 'attr_list']
+         )
+ 
+-    def testFencedCodeBooleanAttrsWithoutCodehilite(self):
+-        # Boolean options are serialized like `attr_list` attributes when `codehilite` is not enabled (#1713).
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                '''
+-                ```{.py linenums=true}
+-                # Some python code
+-                ```
+-                '''
+-            ),
+-            self.dedent(
+-                '''
+-                <pre><code class="language-py" linenums="linenums"># Some python code
+-                </code></pre>
+-                '''
+-            ),
+-            extensions=['fenced_code', 'attr_list']
+-        )
+-
+-    def testFencedCodeFalseBooleanAttrWithoutCodehilite(self):
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                '''
+-                ```{.py linenums=false}
+-                # Some python code
+-                ```
+-                '''
+-            ),
+-            self.dedent(
+-                '''
+-                <pre><code class="language-py"># Some python code
+-                </code></pre>
+-                '''
+-            ),
+-            extensions=['fenced_code', 'attr_list']
+-        )
+-
+-    def testFencedCodeBooleanAttrsHtmlOutput(self):
+-        # Only `linenums` is parsed as a boolean; other values stay strings.
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                '''
+-                ```{.py hidden=true linenums=true}
+-                # Some python code
+-                ```
+-                '''
+-            ),
+-            self.dedent(
+-                '''
+-                <pre><code class="language-py" hidden="true" linenums="linenums"># Some python code
+-                </code></pre>
+-                '''
+-            ),
+-            extensions=['fenced_code', 'attr_list'],
+-            output_format='html'
+-        )
+-
+-    def testFencedCodeValuelessAttrWithoutCodehilite(self):
+-        # A valueless attribute is written with its name as the value, like `attr_list` does.
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                '''
+-                ```{.py data-foo}
+-                # Some python code
+-                ```
+-                '''
+-            ),
+-            self.dedent(
+-                '''
+-                <pre><code class="language-py" data-foo="data-foo"># Some python code
+-                </code></pre>
+-                '''
+-            ),
+-            extensions=['fenced_code', 'attr_list']
+-        )
+-
+-    def testFencedCodeBooleanAndStringAttrsMixed(self):
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                '''
+-                ```{.py linenums=true title="a & b" guess_lang=false}
+-                # Some python code
+-                ```
+-                '''
+-            ),
+-            self.dedent(
+-                '''
+-                <pre><code class="language-py" linenums="linenums" title="a &amp; b"># Some python code
+-                </code></pre>
+-                '''
+-            ),
+-            extensions=['fenced_code', 'attr_list']
+-        )
+-
+-    def testFencedCodeBooleanAttrsXhtmlOutput(self):
+-        # Explicit `xhtml` output: the same as the default.
+-        self.assertMarkdownRenders(
+-            '```{.py hidden=true linenums=true}\n# Some python code\n```',
+-            '<pre><code class="language-py" hidden="true" linenums="linenums"># Some python code\n</code></pre>',
+-            extensions=['fenced_code', 'attr_list'],
+-            output_format='xhtml'
+-        )
+-
+-    def testFencedCodeFalseBooleanAttrHtmlOutput(self):
+-        self.assertMarkdownRenders(
+-            '```{.py linenums=false}\n# Some python code\n```',
+-            '<pre><code class="language-py"># Some python code\n</code></pre>',
+-            extensions=['fenced_code', 'attr_list'],
+-            output_format='html'
+-        )
+-
+-    def testFencedCodeValuelessAttrHtmlOutput(self):
+-        self.assertMarkdownRenders(
+-            '```{.py data-foo}\n# Some python code\n```',
+-            '<pre><code class="language-py" data-foo="data-foo"># Some python code\n</code></pre>',
+-            extensions=['fenced_code', 'attr_list'],
+-            output_format='html'
+-        )
+-
+-    def testFencedCodeBooleanAndStringAttrsMixedHtmlOutput(self):
+-        self.assertMarkdownRenders(
+-            '```{.py linenums=true title="a & b" guess_lang=false}\n# Some python code\n```',
+-            '<pre><code class="language-py" linenums="linenums" title="a &amp; b"># Some python code\n</code></pre>',
+-            extensions=['fenced_code', 'attr_list'],
+-            output_format='html'
+-        )
+-
+-    def testMultipleFencedBlocks(self):
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                '''
+-                Text before.
+-
+-                ```python
+-                first = 1
+-                ```
+-
+-                Text between.
+-
+-                ~~~
+-                second
+-                ~~~
+-
+-                Text after.
+-                '''
+-            ),
+-            self.dedent(
+-                '''
+-                <p>Text before.</p>
+-                <pre><code class="language-python">first = 1
+-                </code></pre>
+-                <p>Text between.</p>
+-                <pre><code>second
+-                </code></pre>
+-                <p>Text after.</p>
+-                '''
+-            ),
+-            extensions=['fenced_code']
+-        )
+-
+-    def testAdjacentFencedBlocks(self):
+-        # The second block opens on the line right after the first one closes.
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                '''
+-                ```
+-                first
+-                ```
+-                ~~~
+-                second
+-                ~~~
+-                '''
+-            ),
+-            self.dedent(
+-                '''
+-                <pre><code>first
+-                </code></pre>
+-                <pre><code>second
+-                </code></pre>
+-                '''
+-            ),
+-            extensions=['fenced_code']
+-        )
+-
+-    def testFencedBlockAtEndWithoutNewline(self):
+-        self.assertMarkdownRenders(
+-            'Text.\n\n```\ncode\n```',
+-            '<p>Text.</p>\n<pre><code>code\n</code></pre>',
+-            extensions=['fenced_code']
+-        )
+-
+-    def testManyFencedBlocks(self):
+-        self.assertMarkdownRenders(
+-            '\n\n'.join(f'Paragraph {i}.\n\n```\nblock {i}\n```' for i in range(50)),
+-            '\n'.join(f'<p>Paragraph {i}.</p>\n<pre><code>block {i}\n</code></pre>' for i in range(50)),
+-            extensions=['fenced_code']
+-        )
+-
+ 
+ class TestFencedCodeWithCodehilite(TestCase):
+ 
+diff --git a/tests/test_syntax/extensions/test_footnotes.py b/tests/test_syntax/extensions/test_footnotes.py
+index ddb3431..896e1fc 100644
+--- a/tests/test_syntax/extensions/test_footnotes.py
++++ b/tests/test_syntax/extensions/test_footnotes.py
+@@ -19,8 +19,6 @@ Copyright 2004 Manfred Stienstra (the original version)
+ License: BSD (see LICENSE.md for details).
+ """
+ 
+-from markdown import Markdown
+-from markdown.extensions.footnotes import FootnoteExtension
+ from markdown.test_tools import TestCase
+ 
+ 
+@@ -267,157 +265,6 @@ class TestFootnotes(TestCase):
+             '</div>'
+         )
+ 
+-    def test_consecutive_footnotes_last_multi_line(self):
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                """
+-                [^1]: Footnote 1
+-                [^2]: Footnote 2
+-                    line 2
+-                """
+-            ),
+-            '<div class="footnote">\n'
+-            '<hr />\n'
+-            '<ol>\n'
+-            '<li id="fn:1">\n'
+-            '<p>Footnote 1&#160;<a class="footnote-backref" href="#fnref:1"'
+-            ' title="Jump back to footnote 1 in the text">&#8617;</a></p>\n'
+-            '</li>\n'
+-            '<li id="fn:2">\n'
+-            '<p>Footnote 2\nline 2&#160;<a class="footnote-backref" href="#fnref:2"'
+-            ' title="Jump back to footnote 2 in the text">&#8617;</a></p>\n'
+-            '</li>\n'
+-            '</ol>\n'
+-            '</div>'
+-        )
+-
+-    def test_consecutive_footnotes_last_multi_line_lazy_indent(self):
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                """
+-                [^1]: Footnote 1
+-                [^2]: Footnote 2
+-                line 2
+-                """
+-            ),
+-            '<div class="footnote">\n'
+-            '<hr />\n'
+-            '<ol>\n'
+-            '<li id="fn:1">\n'
+-            '<p>Footnote 1&#160;<a class="footnote-backref" href="#fnref:1"'
+-            ' title="Jump back to footnote 1 in the text">&#8617;</a></p>\n'
+-            '</li>\n'
+-            '<li id="fn:2">\n'
+-            '<p>Footnote 2\nline 2&#160;<a class="footnote-backref" href="#fnref:2"'
+-            ' title="Jump back to footnote 2 in the text">&#8617;</a></p>\n'
+-            '</li>\n'
+-            '</ol>\n'
+-            '</div>'
+-        )
+-
+-    def test_consecutive_footnotes_last_multi_paragraph(self):
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                """
+-                [^1]: Footnote 1
+-                [^2]: Footnote 2
+-
+-                    paragraph 2
+-                """
+-            ),
+-            '<div class="footnote">\n'
+-            '<hr />\n'
+-            '<ol>\n'
+-            '<li id="fn:1">\n'
+-            '<p>Footnote 1&#160;<a class="footnote-backref" href="#fnref:1"'
+-            ' title="Jump back to footnote 1 in the text">&#8617;</a></p>\n'
+-            '</li>\n'
+-            '<li id="fn:2">\n'
+-            '<p>Footnote 2</p>\n'
+-            '<p>paragraph 2&#160;<a class="footnote-backref" href="#fnref:2"'
+-            ' title="Jump back to footnote 2 in the text">&#8617;</a></p>\n'
+-            '</li>\n'
+-            '</ol>\n'
+-            '</div>'
+-        )
+-
+-    def test_paragraph_before_consecutive_footnotes(self):
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                """
+-                paragraph[^1]
+-                [^1]: Footnote 1
+-                [^2]: Footnote 2
+-                """
+-            ),
+-            '<p>paragraph<sup id="fnref:1"><a class="footnote-ref" href="#fn:1">1</a></sup></p>\n'
+-            '<div class="footnote">\n'
+-            '<hr />\n'
+-            '<ol>\n'
+-            '<li id="fn:1">\n'
+-            '<p>Footnote 1&#160;<a class="footnote-backref" href="#fnref:1"'
+-            ' title="Jump back to footnote 1 in the text">&#8617;</a></p>\n'
+-            '</li>\n'
+-            '<li id="fn:2">\n'
+-            '<p>Footnote 2&#160;<a class="footnote-backref" href="#fnref:2"'
+-            ' title="Jump back to footnote 2 in the text">&#8617;</a></p>\n'
+-            '</li>\n'
+-            '</ol>\n'
+-            '</div>'
+-        )
+-
+-    def test_consecutive_footnotes_before_setext_underline(self):
+-        """
+-        A setext underline after consecutive footnotes is a lazily indented line
+-        of the last footnote, and does not turn that definition into a header.
+-        """
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                """
+-                [^1]: Footnote 1
+-                [^2]: Footnote 2
+-                ===
+-                """
+-            ),
+-            '<div class="footnote">\n'
+-            '<hr />\n'
+-            '<ol>\n'
+-            '<li id="fn:1">\n'
+-            '<p>Footnote 1&#160;<a class="footnote-backref" href="#fnref:1"'
+-            ' title="Jump back to footnote 1 in the text">&#8617;</a></p>\n'
+-            '</li>\n'
+-            '<li id="fn:2">\n'
+-            '<h1>Footnote 2</h1>\n'
+-            '<p><a class="footnote-backref" href="#fnref:2"'
+-            ' title="Jump back to footnote 2 in the text">&#8617;</a></p>\n'
+-            '</li>\n'
+-            '</ol>\n'
+-            '</div>'
+-        )
+-
+-    def test_many_footnote_definitions(self):
+-        """
+-        Consecutive footnote definitions should be consumed together rather
+-        than returning the remainder of the block to be parsed once per
+-        definition.
+-        """
+-        count = 5000
+-        self.assertMarkdownRenders(
+-            ''.join(f'[^{i}]: Footnote {i}\n' for i in range(count)),
+-            '<div class="footnote">\n'
+-            '<hr />\n'
+-            '<ol>\n'
+-            + ''.join(
+-                f'<li id="fn:{i}">\n'
+-                f'<p>Footnote {i}&#160;<a class="footnote-backref" href="#fnref:{i}"'
+-                f' title="Jump back to footnote {i + 1} in the text">&#8617;</a></p>\n'
+-                '</li>\n'
+-                for i in range(count)
+-            )
+-            + '</ol>\n'
+-            '</div>'
+-        )
+-
+     def test_backlink_text(self):
+         """Test back-link configuration."""
+ 
+@@ -631,67 +478,6 @@ class TestFootnotes(TestCase):
+             '</div>'
+         )
+ 
+-    def test_indented_footnote_definition_within_footnote_definition(self):
+-        """Test an indented footnote definition within a footnote definition.
+-
+-        Footnote definitions are not recognized within a footnote definition
+-        (matching PHP Markdown Extra): the nested definition remains as text
+-        in the parent footnote rather than being dropped or extracted.
+-        """
+-
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                """
+-                Main[^1].
+-
+-                [^1]: First
+-
+-                    [^2]: Second
+-                """
+-            ),
+-            '<p>Main<sup id="fnref:1"><a class="footnote-ref" href="#fn:1">1</a></sup>.</p>\n'
+-            '<div class="footnote">\n'
+-            '<hr />\n'
+-            '<ol>\n'
+-            '<li id="fn:1">\n'
+-            '<p>First</p>\n'
+-            '<p>[^2]: Second&#160;<a class="footnote-backref" href="#fnref:1" '
+-            'title="Jump back to footnote 1 in the text">&#8617;</a></p>\n'
+-            '</li>\n'
+-            '</ol>\n'
+-            '</div>'
+-        )
+-
+-    def test_referenced_indented_footnote_definition_within_footnote_definition(self):
+-        """Test a reference to an indented definition nested in a footnote.
+-
+-        As the nested definition is not recognized, the reference is not
+-        resolved either and remains as text; no dead `#fn:2` anchor is made.
+-        """
+-
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                """
+-                Main[^1].
+-
+-                [^1]: First [^2]
+-
+-                    [^2]: Second
+-                """
+-            ),
+-            '<p>Main<sup id="fnref:1"><a class="footnote-ref" href="#fn:1">1</a></sup>.</p>\n'
+-            '<div class="footnote">\n'
+-            '<hr />\n'
+-            '<ol>\n'
+-            '<li id="fn:1">\n'
+-            '<p>First [^2]</p>\n'
+-            '<p>[^2]: Second&#160;<a class="footnote-backref" href="#fnref:1" '
+-            'title="Jump back to footnote 1 in the text">&#8617;</a></p>\n'
+-            '</li>\n'
+-            '</ol>\n'
+-            '</div>'
+-        )
+-
+     def test_footnote_reference_within_blockquote(self):
+         """Test footnote reference within a blockquote."""
+ 
+@@ -836,16 +622,6 @@ class TestFootnotes(TestCase):
+             '</div>'
+         )
+ 
+-    def test_many_duplicate_footnote_references(self):
+-        """Test that many references to one footnote get sequential ids."""
+-        ext = FootnoteExtension()
+-        Markdown(extensions=[ext]).convert('[^a]' * 2000 + '\n\n[^a]: A footnote.')
+-        self.assertEqual(ext.found_refs, {'fnref:a': 2000})
+-        self.assertEqual(
+-            ext.used_refs,
+-            {'fnref:a'} | {'fnref{}:a'.format(i) for i in range(2, 2001)}
+-        )
+-
+     def test_footnote_reference_without_definition(self):
+         """Test footnote reference without corresponding definition."""
+ 
+diff --git a/tests/test_syntax/extensions/test_legacy_attrs.py b/tests/test_syntax/extensions/test_legacy_attrs.py
+index 4307d54..44e8a61 100644
+--- a/tests/test_syntax/extensions/test_legacy_attrs.py
++++ b/tests/test_syntax/extensions/test_legacy_attrs.py
+@@ -65,20 +65,3 @@ class TestLegacyAtrributes(TestCase):
+             """),  # noqa: E501
+             extensions=['legacy_attrs']
+         )
+-
+-    def testLegacyAttrsSanitizesName(self):
+-        # An attribute name is sanitized so it cannot break out of the element (see #1663).
+-        self.assertMarkdownRenders(
+-            'text {@x><svg/onload=alert(1)=y} more',
+-            '<p x_svg_onload_alert_1_="y">text  more</p>',
+-            extensions=['legacy_attrs']
+-        )
+-
+-    def testLegacyAttrsManyUnclosed(self):
+-        # Each `{@` with no closing `}` used to be rescanned to the end of the text for every `=`.
+-        text = '{@a=' * 2000
+-        self.assertMarkdownRenders(
+-            text,
+-            f'<p>{text}</p>',
+-            extensions=['legacy_attrs']
+-        )
+diff --git a/tests/test_syntax/extensions/test_tables.py b/tests/test_syntax/extensions/test_tables.py
+index f07118e..4e33d1a 100644
+--- a/tests/test_syntax/extensions/test_tables.py
++++ b/tests/test_syntax/extensions/test_tables.py
+@@ -843,122 +843,6 @@ Content Cell  |  
+             extensions=['tables']
+         )
+ 
+-    def test_many_lines_in_one_block(self):
+-        """
+-        Testing a block for a table should only look at the first rows, as the
+-        remainder of a long block can be tested once per line.
+-        """
+-        count = 5000
+-        self.assertMarkdownRenders(
+-            '# Header\n' * count,
+-            '<h1>Header</h1>\n' * (count - 1) + '<h1>Header</h1>',
+-            extensions=['tables']
+-        )
+-
+-    def test_table_after_header_in_same_block(self):
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                """
+-                # Table
+-                | A | B |
+-                |---|---|
+-                | a | b |
+-                """
+-            ),
+-            self.dedent(
+-                """
+-                <h1>Table</h1>
+-                <table>
+-                <thead>
+-                <tr>
+-                <th>A</th>
+-                <th>B</th>
+-                </tr>
+-                </thead>
+-                <tbody>
+-                <tr>
+-                <td>a</td>
+-                <td>b</td>
+-                </tr>
+-                </tbody>
+-                </table>
+-                """
+-            ),
+-            extensions=['tables']
+-        )
+-
+-    def test_no_table_after_paragraph_line_in_same_block(self):
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                """
+-                Not a table
+-                | A | B |
+-                |---|---|
+-                | a | b |
+-                """
+-            ),
+-            self.dedent(
+-                """
+-                <p>Not a table
+-                | A | B |
+-                |---|---|
+-                | a | b |</p>
+-                """
+-            ),
+-            extensions=['tables']
+-        )
+-
+-    def test_single_column_table_after_header_in_same_block(self):
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                """
+-                # Table
+-                | A |
+-                |---|
+-                | a |
+-                """
+-            ),
+-            self.dedent(
+-                """
+-                <h1>Table</h1>
+-                <table>
+-                <thead>
+-                <tr>
+-                <th>A</th>
+-                </tr>
+-                </thead>
+-                <tbody>
+-                <tr>
+-                <td>a</td>
+-                </tr>
+-                </tbody>
+-                </table>
+-                """
+-            ),
+-            extensions=['tables']
+-        )
+-
+-    def test_no_single_column_table_with_row_without_pipe(self):
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                """
+-                | A |
+-                |---|
+-                | a |
+-                not a row
+-                """
+-            ),
+-            self.dedent(
+-                """
+-                <p>| A |
+-                |---|
+-                | a |
+-                not a row</p>
+-                """
+-            ),
+-            extensions=['tables']
+-        )
+-
+     def test_align_columns_legacy(self):
+         self.assertMarkdownRenders(
+             self.dedent(
+diff --git a/tests/test_syntax/extensions/test_toc.py b/tests/test_syntax/extensions/test_toc.py
+index 7072b4b..372ba09 100644
+--- a/tests/test_syntax/extensions/test_toc.py
++++ b/tests/test_syntax/extensions/test_toc.py
+@@ -22,7 +22,6 @@ License: BSD (see LICENSE.md for details).
+ from markdown.test_tools import TestCase
+ from markdown import Markdown
+ from markdown.extensions.toc import TocExtension, strip_tags, unique
+-from markdown.extensions.attr_list import AttrListExtension
+ from markdown.extensions.nl2br import Nl2BrExtension
+ 
+ 
+@@ -156,53 +155,6 @@ class TestTOC(TestCase):
+         self.assertEqual(md.toc, '')
+         self.assertEqual(md.toc_tokens, [])
+ 
+-    def testHTMLAttributeWithAngleBracket(self):
+-        for quote in ['"', "'"]:
+-            with self.subTest(quote=quote):
+-                heading = f'<abbr title={quote}Python > 3{quote}>Python</abbr> support'
+-                self.assertMarkdownRenders(
+-                    f'# {heading}',
+-                    f'<h1 id="python-support">{heading}</h1>',
+-                    expected_attrs={
+-                        'toc': (
+-                            '<div class="toc">\n<ul>\n'
+-                            '<li><a href="#python-support">Python support</a></li>\n'
+-                            '</ul>\n</div>\n'
+-                        ),
+-                        'toc_tokens': [{
+-                            'level': 1,
+-                            'id': 'python-support',
+-                            'name': 'Python support',
+-                            'html': heading,
+-                            'data-toc-label': '',
+-                            'children': []
+-                        }]
+-                    }
+-                )
+-
+-    def testCustomLabelAttributeWithAngleBracket(self):
+-        label = '<abbr title="Python > 3">Python</abbr> &amp; support'
+-        self.assertMarkdownRenders(
+-            f"# Python support {{data-toc-label='{label}'}}",
+-            '<h1 id="python-support">Python support</h1>',
+-            expected_attrs={
+-                'toc': (
+-                    '<div class="toc">\n<ul>\n'
+-                    '<li><a href="#python-support">Python &amp; support</a></li>\n'
+-                    '</ul>\n</div>\n'
+-                ),
+-                'toc_tokens': [{
+-                    'level': 1,
+-                    'id': 'python-support',
+-                    'name': 'Python &amp; support',
+-                    'html': 'Python support',
+-                    'data-toc-label': label,
+-                    'children': []
+-                }]
+-            },
+-            extensions=[TocExtension(), 'attr_list']
+-        )
+-
+     def testUniqueIds(self):
+         self.assertMarkdownRenders(
+             self.dedent(
+@@ -446,44 +398,6 @@ class TestTOC(TestCase):
+         self.assertEqual(unique('foo', ids), 'foo_1')
+         self.assertEqual(ids, {'foo', 'foo_1'})
+ 
+-    def testTOCUniqueFuncCounters(self):
+-        """
+-        With a cache of counters, `unique` must return the same ids it does
+-        without one, including when ids with gaps or leading zeros exist.
+-        """
+-        ids = {'foo', 'foo_1', 'foo_3'}
+-        counters = {}
+-        self.assertEqual(unique('foo', ids, counters), 'foo_2')
+-        self.assertEqual(unique('foo', ids, counters), 'foo_4')
+-        self.assertEqual(unique('foo_1', ids, counters), 'foo_5')
+-        self.assertEqual(unique('foo_8', ids, counters), 'foo_8')
+-        self.assertEqual(unique('foo_8', ids, counters), 'foo_9')
+-        self.assertEqual(unique('foo', ids, counters), 'foo_6')
+-        # `foo_07` is taken but `foo_7` is still free.
+-        self.assertEqual(unique('foo_07', ids, counters), 'foo_07')
+-        self.assertEqual(unique('foo_07', ids, counters), 'foo_10')
+-        self.assertEqual(unique('foo', ids, counters), 'foo_7')
+-        self.assertEqual(unique('foo', ids, counters), 'foo_11')
+-        self.assertEqual(counters, {'foo': 11})
+-        self.assertEqual(
+-            ids,
+-            {'foo', 'foo_07'} | {f'foo_{i}' for i in range(1, 12)}
+-        )
+-
+-    def testManyHeadersWithSameText(self):
+-        """
+-        Each header with the same text as earlier headers gets the next free id
+-        without checking every id already given to those headers again.
+-        """
+-        count = 10000
+-        self.assertMarkdownRenders(
+-            '# Header\n' * count,
+-            '\n'.join(
+-                ['<h1 id="header">Header</h1>'] +
+-                [f'<h1 id="header_{i}">Header</h1>' for i in range(1, count)]
+-            )
+-        )
+-
+     def testTocInHeaders(self):
+         self.assertMarkdownRenders(
+             self.dedent(
+@@ -1540,18 +1454,6 @@ class testStripTags(TestCase):
+             'foo bar'
+         )
+ 
+-    def testStripElementWithQuotedBrackets(self):
+-        for tag in [
+-            '<abbr title="Python > 3">',
+-            "<abbr title='Python > 3'>",
+-            '<abbr title="3 < Python > 2">',
+-            '<abbr title="Python\n> 3">',
+-            '<abbr title="Python\'s > operator">',
+-            "<abbr title='The \"greater than\" > operator'>",
+-        ]:
+-            with self.subTest(tag=tag):
+-                self.assertEqual(strip_tags(f'foo {tag}bar</abbr>'), 'foo bar')
+-
+     def testStripComment(self):
+         self.assertEqual(
+             strip_tags('foo <!-- comment --> bar'),
+@@ -1575,74 +1477,3 @@ class testStripTags(TestCase):
+             strip_tags('foo &lt; &amp; &lt; bar'),
+             'foo &lt; &amp; &lt; bar'
+         )
+-
+-
+-class TestTOCWithAttrList(TestCase):
+-    """The `toc` extension together with `attr_list` (#1705, #1712)."""
+-
+-    maxDiff = None
+-    default_kwargs = {
+-        'extensions': [TocExtension(), AttrListExtension()]
+-    }
+-
+-    def testBareIdAttribute(self):
+-        # The `attr_list` extension writes bare attributes with a value of
+-        # None. A valueless `id` is no id at all, so `toc` generates a slug
+-        # for it like for any other id-less heading instead of raising a
+-        # `TypeError`.
+-        self.assertMarkdownRenders(
+-            '#d {id}',
+-            '<h1 id="d">d</h1>'
+-        )
+-
+-    def testBareIdAttributeWithTOCMarker(self):
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                '''
+-                [TOC]
+-
+-                # Heading One {id}
+-                '''
+-            ),
+-            '<div class="toc">\n'
+-              '<ul>\n'                                                 # noqa
+-                '<li><a href="#heading-one">Heading One</a></li>\n'   # noqa
+-              '</ul>\n'                                                # noqa
+-            '</div>\n'
+-            '<h1 id="heading-one">Heading One</h1>'
+-        )
+-
+-    def testBareDataTocLabelAttribute(self):
+-        # A valueless `data-toc-label` is treated like a missing one: the
+-        # heading text is used as the TOC name and the attribute is removed.
+-        self.assertMarkdownRenders(
+-            '# Hello {: data-toc-label }',
+-            '<h1 id="hello">Hello</h1>',
+-            expected_attrs={
+-                'toc_tokens': [{
+-                    'level': 1,
+-                    'id': 'hello',
+-                    'name': 'Hello',
+-                    'html': 'Hello',
+-                    'data-toc-label': '',
+-                    'children': []
+-                }]
+-            }
+-        )
+-
+-    def testBareDataTocLabelAttributeWithTOCMarker(self):
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                '''
+-                [TOC]
+-
+-                # Heading One {: data-toc-label }
+-                '''
+-            ),
+-            '<div class="toc">\n'
+-              '<ul>\n'                                                 # noqa
+-                '<li><a href="#heading-one">Heading One</a></li>\n'   # noqa
+-              '</ul>\n'                                                # noqa
+-            '</div>\n'
+-            '<h1 id="heading-one">Heading One</h1>'
+-        )
+diff --git a/tests/test_syntax/inline/test_autolinks.py b/tests/test_syntax/inline/test_autolinks.py
+index 751ef13..b6bd1cf 100644
+--- a/tests/test_syntax/inline/test_autolinks.py
++++ b/tests/test_syntax/inline/test_autolinks.py
+@@ -24,72 +24,6 @@ from markdown.test_tools import TestCase
+ 
+ class TestAutomaticLinks(TestCase):
+ 
+-    def test_url_schemes(self):
+-        for url in (
+-            'http://example.org',
+-            'https://example.org',
+-            'ftp://example.org',
+-            'ftps://example.org',
+-            'HtTpS://example.org',
+-            'ssh://example.org',
+-            'git://example.org/repo',
+-            's3://bucket/key',
+-            'git+ssh://example.org/repo',
+-            'x.y-z://example.org',
+-        ):
+-            with self.subTest(url=url):
+-                self.assertMarkdownRenders(
+-                    f'<{url}>',
+-                    f'<p><a href="{url}">{url}</a></p>'
+-                )
+-
+-    def test_url_schemes_with_userinfo(self):
+-        for url in (
+-            'ssh://user@example.org/path',
+-            'git+ssh://git@example.org/repo.git',
+-        ):
+-            with self.subTest(url=url):
+-                self.assertMarkdownRenders(
+-                    f'<{url}>',
+-                    f'<p><a href="{url}">{url}</a></p>'
+-                )
+-
+-    def test_url_scheme_with_query(self):
+-        self.assertMarkdownRenders(
+-            '<ssh://example.org/path?q=one&x=two>',
+-            '<p><a href="ssh://example.org/path?q=one&amp;x=two">'
+-            'ssh://example.org/path?q=one&amp;x=two</a></p>'
+-        )
+-
+-    def test_adjacent_url_schemes(self):
+-        self.assertMarkdownRenders(
+-            'Before <ssh://one><git://two> after',
+-            '<p>Before <a href="ssh://one">ssh://one</a>'
+-            '<a href="git://two">git://two</a> after</p>'
+-        )
+-
+-    def test_url_scheme_without_closing_bracket(self):
+-        self.assertMarkdownRenders(
+-            '<ssh://example.org',
+-            '<p>&lt;ssh://example.org</p>'
+-        )
+-
+-    def test_url_scheme_in_code_span(self):
+-        self.assertMarkdownRenders(
+-            '`<ssh://example.org>`',
+-            '<p><code>&lt;ssh://example.org&gt;</code></p>'
+-        )
+-
+-    def test_invalid_url_schemes(self):
+-        for source, expected in (
+-            ('<1http://example.org>', '<p>&lt;1http://example.org&gt;</p>'),
+-            ('<git_ssh://example.org>', '<p><git_ssh://example.org></p>'),
+-            ('<urn:foo>', '<p><urn:foo></p>'),
+-            ('<em>boo!</em>', '<p><em>boo!</em></p>'),
+-        ):
+-            with self.subTest(source=source):
+-                self.assertMarkdownRenders(source, expected)
+-
+     def test_email_address(self):
+         self.assertMarkdownRenders(
+             'asdfasdfadsfasd <yuri@freewisdom.org> or you can say ',
+diff --git a/tests/test_syntax/inline/test_code.py b/tests/test_syntax/inline/test_code.py
+index cf54de7..c7ccc4b 100644
+--- a/tests/test_syntax/inline/test_code.py
++++ b/tests/test_syntax/inline/test_code.py
+@@ -79,18 +79,3 @@ class TestCode(TestCase):
+                 """
+             )
+         )
+-
+-    def test_bigger_end(self):
+-
+-        # https://github.com/Python-Markdown/markdown/issues/1668
+-        self.assertMarkdownRenders(
+-            'a ``` b ````` c',
+-            '<p>a ``` b ````` c</p>'
+-        )
+-
+-    def test_smaller_end(self):
+-
+-        self.assertMarkdownRenders(
+-            'a ``` b `` c',
+-            '<p>a <code>` b</code> c</p>'
+-        )
+diff --git a/tests/test_syntax/inline/test_emphasis.py b/tests/test_syntax/inline/test_emphasis.py
+index d6d1515..1112895 100644
+--- a/tests/test_syntax/inline/test_emphasis.py
++++ b/tests/test_syntax/inline/test_emphasis.py
+@@ -339,71 +339,6 @@ class TestEmphasis(TestCase):
+             )
+         )
+ 
+-    def test_advanced_nesting(self):
+-
+-        self.assertMarkdownRenders(
+-            self.dedent(
+-                """
+-                **a*bc**
+-
+-                *a**b**c**d**e**f*
+-
+-                ***a**b*cd**e*f***
+-
+-                ***a**b*cd*e**f***
+-
+-                ***a**b*cd*e**f*g*h***
+-
+-                ***a***bc**d*e***
+-
+-                *a**b**c**d**e**f*
+-
+-                *a**b***c**d***e**f*
+-
+-                *a**b***c**d***e**f**
+-
+-                __a _b c__
+-
+-                _a __b __c __d __e __f_
+-
+-                ___a __b _c d__ e_ f___
+-
+-                ___a __b _c d_ e__ f___
+-
+-                ___a __b _c d_ e__ f _g_ h___
+-
+-                ___a ___b c__ d_ e___
+-
+-                _a __b__ _c __d__ _e __f__
+-
+-                ___bold and italic***bold and italic**bold and italic*__ italic_
+-
+-                ***a __b** __c *d__ e*
+-                """
+-            ),
+-            self.dedent(
+-                """
+-                <p>*<em>a<em>bc</em></em></p>
+-                <p><em>a<strong>b</strong>c<strong>d</strong>e**f</em></p>
+-                <p><em><strong>a</strong>b</em>cd<strong>e<em>f</em></strong></p>
+-                <p><em><strong>a</strong>b</em>cd<em>e<strong>f</strong></em></p>
+-                <p><em><strong>a</strong>b</em>cd<em>e**f</em>g<em>h</em>**</p>
+-                <p><strong><em>a</em></strong>bc<strong>d<em>e</em></strong></p>
+-                <p><em>a<strong>b</strong>c<strong>d</strong>e**f</em></p>
+-                <p><em>a<strong>b</strong></em>c<strong>d</strong><em>e</em><em>f</em></p>
+-                <p><em>a<strong>b</strong></em>c<strong>d</strong><em>e</em><em>f</em>*</p>
+-                <p>_<em>a <em>b c</em></em></p>
+-                <p>_a __b __c __d __e _<em>f</em></p>
+-                <p><strong><em>a <em><em>b <em>c d</em></em> e</em> f</em></strong></p>
+-                <p><strong><em>a <strong>b <em>c d</em> e</strong> f</em></strong></p>
+-                <p><strong><em>a <strong>b <em>c d</em> e</strong> f <em>g</em> h</em></strong></p>
+-                <p><strong><em>a <em><strong>b c</strong> d</em> e</em></strong></p>
+-                <p>_a <strong>b</strong> _c <strong>d</strong> _e <strong>f</strong></p>
+-                <p><em><strong>bold and italic<em><strong>bold and italic</strong>bold and italic</em></strong> italic</em></p>
+-                <p><em><strong>a __b</strong> <strong>c *d</strong> e</em></p>
+-                """  # noqa: E501
+-            )
+-        )
+ 
+     def test_non_english(self):
+ 
+@@ -832,128 +767,6 @@ class TestCommonMark(TestCase):
+         )
+ 
+ 
+-class TestEmphasisRuleOfThree(TestCase):
+-    """Test rule of 3, placeholder handling, and cached region handling."""
+-
+-    def test_ambiguous_closer_skips_rejected_opener(self):
+-        """Test that an ambiguous closer can skip an opener rejected by the rule of 3."""
+-
+-        self.assertMarkdownRenders(
+-            '__a "_b"__: x',
+-            '<p><strong>a "_b"</strong>: x</p>'
+-        )
+-
+-    def test_ambiguous_closer_skips_rejected_opener_asterisk(self):
+-        """Test the rule of 3 with asterisks."""
+-
+-        self.assertMarkdownRenders(
+-            '**a "*b"**: x',
+-            '<p><strong>a "*b"</strong>: x</p>'
+-        )
+-
+-    def test_attribute_list_like_content(self):
+-        """Test the rule of 3 with a link followed by attribute list like content."""
+-
+-        self.assertMarkdownRenders(
+-            '__[A](u){target="_blank"}__: x',
+-            '<p><strong><a href="u">A</a>{target="_blank"}</strong>: x</p>'
+-        )
+-
+-    def test_rejected_opener_is_original_run_length(self):
+-        """Test that the original length of a partially consumed run is used for the rule of 3."""
+-
+-        self.assertMarkdownRenders(
+-            '__a_ __"_: x',
+-            '<p>_<em>a</em> __"_: x</p>'
+-        )
+-
+-    def test_unambiguous_closer_unaffected(self):
+-        """Test that an unambiguous closer is not subject to the rule of 3."""
+-
+-        self.assertMarkdownRenders(
+-            '__a "_b" c__ x',
+-            '<p>_<em>a "<em>b" c</em></em> x</p>'
+-        )
+-
+-    def test_remainder_classified_by_original_context(self):
+-        """Test that the unused part of a closing run is classified by what preceded the run."""
+-
+-        self.assertMarkdownRenders(
+-            '_a__"__"_: x',
+-            '<p><em>a</em>_"__"_: x</p>'
+-        )
+-
+-    def test_remainder_classified_by_original_context_three(self):
+-        """Test the unused part of a longer closing run."""
+-
+-        self.assertMarkdownRenders(
+-            '_a___"_"__: x',
+-            '<p><em>a</em>__"_"__: x</p>'
+-        )
+-
+-    def test_placeholder_treated_as_punctuation(self):
+-        """Test that a placeholder from a different delimiter is still treated as punctuation."""
+-
+-        self.assertMarkdownRenders(
+-            '*test*_"test"_',
+-            '<p><em>test</em><em>"test"</em></p>'
+-        )
+-
+-    def test_ambiguous_closer_pairs_with_partially_consumed_opener(self):
+-        """Test that the rule of 3 uses the original run length of a partially consumed opener."""
+-
+-        self.assertMarkdownRenders(
+-            '**a*_**: x',
+-            '<p><strong>a*_</strong>: x</p>'
+-        )
+-
+-    def test_ambiguous_closer_rejected_by_original_run_length(self):
+-        """Test that the rule of 3 still rejects a pairing based on the original run lengths."""
+-
+-        self.assertMarkdownRenders(
+-            '**a*b**: x',
+-            '<p><strong>a*b</strong>: x</p>'
+-        )
+-
+-    def test_stray_token_before_cached_region(self):
+-        """Test that a stray token between cached regions does not corrupt the cached region's offset."""
+-
+-        self.assertMarkdownRenders(
+-            '***l* * **e**',
+-            '<p>**<em>l</em> * <strong>e</strong></p>'
+-        )
+-
+-        self.assertMarkdownRenders(
+-            '**l* * **e**',
+-            '<p>*<em>l</em> * <strong>e</strong></p>'
+-        )
+-
+-    def test_unused_tokens_in_returned_element_tail(self):
+-        """Test tokens inside an element's tail are not processed against regions cached for the parent text."""
+-
+-        self.assertMarkdownRenders(
+-            '__*)a.* *ab_a_ _)_(*',
+-            '<p>_<em><em>)a.</em> *ab_a</em> <em>)</em>(*</p>'
+-        )
+-
+-    def test_rule_of_3_skipped_opener_removed(self):
+-        """Test that openers skipped by the rule of 3 are not paired with the closer."""
+-
+-        self.assertMarkdownRenders(
+-            '***a**b*cd*e**f*g*h***',
+-            '<p><em><strong>a</strong>b</em>cd<em>e**f</em>g<em>h</em>**</p>'
+-        )
+-
+-    def test_rule_of_3_many_unclosed_openers(self):
+-        """Test that unclosed openers rejected by the rule of 3 are not searched again for every closer."""
+-
+-        count = 10000
+-        self.assertMarkdownRenders(
+-            '*a **b*a **b' * count,
+-            '<p>' + '<em>a **b</em>a **b' * count + '</p>'
+-        )
+-
+-
+ class TestProcessorRemoval(TestCase):
+ 
+     def test_remove_processor(self):
+diff --git a/tests/test_syntax/inline/test_links.py b/tests/test_syntax/inline/test_links.py
+index 48464da..e57bd99 100644
+--- a/tests/test_syntax/inline/test_links.py
++++ b/tests/test_syntax/inline/test_links.py
+@@ -164,19 +164,6 @@ class TestInlineLinks(TestCase):
+             '<p><a href="?}]*+|&amp;)">test nonsense</a>.</p>'
+         )
+ 
+-    def test_unclosed_square_brackets(self):
+-        self.assertMarkdownRenders(
+-            '[[[Text](http://link.com) [more [text',
+-            '<p>[[<a href="http://link.com">Text</a> [more [text</p>'
+-        )
+-
+-    def test_many_unclosed_square_brackets(self):
+-        # Each unclosed bracket used to rescan the rest of the text.
+-        self.assertMarkdownRenders(
+-            '[[' * 10000 + '[Text](http://link.com)',
+-            '<p>' + '[[' * 10000 + '<a href="http://link.com">Text</a></p>'
+-        )
+-
+ 
+ class TestReferenceLinks(TestCase):
+ 
