@@ -26,6 +26,7 @@ because that's how I got to the ones that work.
 
 | Task | Repo | Type | Result |
 |---|---|---|---|
+| [`tasks/pyparsing-results-edge-cases`](tasks/pyparsing-results-edge-cases) | [pyparsing](https://github.com/pyparsing/pyparsing) | Bug hunt: seventeen QuotedString, bounded-repetition, ParseResults, helper and output bugs, graded on upstream's tests; hangs count as failures | **Accepted**: 0 of 3 attempts passed (1, 13, 7 failing checks of 101); narrow, see notes |
 | [`tasks/markdown-extensions-edge-cases`](tasks/markdown-extensions-edge-cases) | [Python-Markdown](https://github.com/Python-Markdown/markdown) | Bug hunt: 28 quadratic-time, crash, unsafe-HTML, CommonMark and extension-syntax bugs, graded on upstream's tests with time limits | **Accepted**: 0 of 3 attempts passed (46, 57, 58 failing checks of 68 tests) |
 | [`tasks/sqlparse-format-edge-cases`](tasks/sqlparse-format-edge-cases) | [sqlparse](https://github.com/andialbrecht/sqlparse) | Bug hunt: fifteen output-escaping, lexer, grouping, crash, quadratic-time and CLI bugs, graded on upstream's tests plus timing checks | **Accepted**: 0 of 3 attempts passed (33, 31, 31 / 35) |
 | [`tasks/babel-cldr-gettext-edge-cases`](tasks/babel-cldr-gettext-edge-cases) | [Babel](https://github.com/python-babel/babel) | Bug hunt: 21 UTS #35/CLDR formatting, parsing, gettext catalog and extraction bugs, graded on upstream's own tests | **Accepted**: 0 of 3 attempts passed (121/155, 151/171, 141/171) |

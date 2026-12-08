@@ -1,0 +1,1483 @@
+diff --git a/CHANGES b/CHANGES
+index c649793..a94c5bb 100644
+--- a/CHANGES
++++ b/CHANGES
+@@ -27,21 +27,8 @@ Required Python versions by pyparsing version
+ 
+ Version 3.3.3 - in development
+ ------------------------------
+-- Fixed `QuotedString` translation of octal, hex, and ``\\u`` escapes.
+-  The unquote regex is built from an rf-string, so the ``{3}``, ``{2}``,
+-  and ``{4}`` quantifiers were being treated as f-string fields.
+-  Fixes Issue #679, submitted by ANSHUL SINGH et AI.
+-
+ - Added support for Python 3.15.
+ 
+-- Fixed `expr[0, 1]` with a results name returning a list instead of a
+-  scalar, and setting the name to `[]` when nothing matched. A single optional
+-  repetition is built as `Opt` again. Fixes Issue #674, PR #682 submitted by
+-  fhgffy et AI.
+-
+-- Parse actions that return a tuple value for a named expression formerly saved
+-  just the first value of the tuple. Now they return the entire tuple. Partially
+-  fixes Issue #401, PR #640 submitted by Vincent Gao et AI.
+ 
+ - Fixed CI unit test jobs selecting a tox environment with no test commands.
+   The matrix and fallback now select `py-unit`, as diagnosed and proposed by
+@@ -58,33 +45,9 @@ Version 3.3.3 - in development
+   - Fixed incidental bug when Dict tries to create a dict with a `ParseResults`
+     value for a key (not hashable).
+ 
+-- Fixed `Word(..., max=n)` raising instead of matching up to `max` characters
+-  when the character set contained whitespace - `Word(nums, max=3)` and
+-  `Word(nums + " ", max=3)` gave opposite results on
+-  the same input. Now both forms match up to `max` and leave the rest for
+-  the next parser. PR #646 submitted by Andrew Chen et AI.
+-
+-- Fixed `QuotedString` stripping whitespace that is part of a multi-character
+-  quote delimiter, e.g. the leading newline in `QuotedString("\n;",
+-  multiline=True)`. The delimiter was silently collapsed to `";"`, so the
+-  newline was ignored when matching. `QuotedString` now only rejects
+-  quote_char/end_quote_char values that are empty or entirely whitespace, and
+-  preserves any surrounding whitespace that is part of a valid delimiter.
+-  Reported in issue #492.
+-
+-- Fixed `pyparsing_common.as_datetime` raising `Invalid date/time: microsecond
+-  must be in 0..999999` for valid ISO-8601 timestamps whose fractional seconds
+-  round up to a full second (e.g. `2021-06-15T12:30:59.9999995`, common in
+-  nanosecond-precision timestamps). The rounded microseconds are now added via
+-  `timedelta` so the value carries into the next second instead of overflowing
+-  the `datetime` microsecond argument. PR submitted by Andrew Chen et AI.
+-
+-- Fixed debug output corruption when a parsed line contains a carriage return or
+-  other control character. `set_debug()` printed the source line verbatim, so a
+-  stray `\r` returned the terminal cursor to column 0 and overwrote the "Match ...
+-  at loc" text. Control characters in the debug line are now shown escaped, and the
+-  marker caret stays aligned with the match location. Issue #496, reported by
+-  Matthew Rowles.
++
++
++
+ 
+ - Fixed `ParseResults.copy()` sharing its results-name bookkeeping with the original.
+   The copy got its own token list, but the per-name lists of matched occurrences were
+@@ -97,28 +60,8 @@ Version 3.3.3 - in development
+   `ParseResults` objects to non-`ParseResults` objects, instead of expected
+   `TypeError`. PR submitted by Vincent Gao et AI.
+ 
+-- Fixed `ParseResults.__iadd__` (``+=``) leaking an `AttributeError` about a
+-  private attribute when the right-hand operand is not a `ParseResults` (e.g.
+-  `results += [1]`). It now returns `NotImplemented` so Python raises a
+-  `TypeError`, matching the `__add__` operator. PR submitted by Andrew Chen et AI.
+-
+-- Fixed `pyparsing_common.as_datetime` parse action incorrectly scaling fractional
+-  seconds, writing milliseconds into the `datetime` microsecond field (for example
+-  "1997-07-16T19:20:30.45" produced microsecond 449 instead of 450000). Fractional
+-  seconds are now scaled to microseconds, matching `convert_to_datetime` and the
+-  standard library. PR submitted by Vincent Gao.
+-
+-- Fixed matching bug in `match_previous_expr()`, when expression is modified with
+-  `leave_whitespace(recursive=True)`. Issue #633, reported by Ahmed Mohamed Abdelaal,
+-  PR submitted by fcardosojr18 et AI.
+-
+-- Fixed `match_previous_expr()` failing to match nested or repeated expressions, so that
+-  it can now be used for matching nested open/close tags. A new guard parse action was
+-  added on every match of the repeated expression and never removed, so all of them ran
+-  on each attempt to match and only one could succeed; a second pair anywhere in the
+-  input would fail, and after a failed parse the expression would keep rejecting valid
+-  input. The pending matches are now kept on a stack, so an inner match pairs with the
+-  nearest enclosing one. Issue #560, PR submitted by Rajesh Kanade et AI.
++
++
+ 
+ - Fixed `Located` reporting a `locn_start` that included leading whitespace when the
+   wrapped expression delegates whitespace skipping to sub-expressions (such as
+@@ -143,9 +86,6 @@ Version 3.3.3 - in development
+ - 5-8% performance boost optimizing `ParseResults.copy()`. Inspired by similar changes
+   made by Evan Hubinger in https://github.com/evhub/cpyparsing.
+ 
+-- Minor performance improvement in builtin quoted string expressions, using `Regex` instead
+-  of `And`.
+-
+ - Added `docs/pyparsing_class.md`, a more comprehensive class diagram capturing the major
+   classes and modules in the pyparsing package.
+ 
+@@ -153,14 +93,6 @@ Version 3.3.3 - in development
+   features, including PEP8 naming, datetime and timezone parsing and conversion, and
+   associated railroad diagram.
+ 
+-- Fixed `RecursionError` when constructing a bounded repetition with a large upper
+-  bound, such as ``expr[..., 1000]`` or ``expr * (0, 1000)``. The optional tail was
+-  built as a deeply nested chain of ``Optional`` expressions, which recursed the upper
+-  bound number of levels deep during both construction and parsing. It is now built as
+-  a flat, bounded ``ZeroOrMore`` loop, so construction and parsing no longer scale with
+-  the upper bound -- and the loop still exits early (stopping at the first non-match),
+-  preserving the original early-exit behavior. Reported in issue #332.
+-
+ 
+ Version 3.3.2 - January, 2026
+ -----------------------------
+diff --git a/pyparsing/common.py b/pyparsing/common.py
+index 123fe58..56924bf 100644
+--- a/pyparsing/common.py
++++ b/pyparsing/common.py
+@@ -1,7 +1,7 @@
+ # common.py
+ from .core import *
+ from .helpers import DelimitedList, any_open_tag, any_close_tag
+-from datetime import datetime, timedelta
++from datetime import datetime
+ import sys
+ 
+ PY_310_OR_LATER = sys.version_info >= (3, 10)
+@@ -204,7 +204,11 @@ class pyparsing_common:
+     integer = (
+         Word(nums)
+         .set_name("integer")
+-        .set_parse_action(convert_to_integer if PY_310_OR_LATER else token_map(int))
++        .set_parse_action(
++            convert_to_integer
++            if PY_310_OR_LATER
++            else token_map(int)
++        )
+     )
+     """expression that parses an unsigned integer, converts to an int"""
+ 
+@@ -216,17 +220,25 @@ class pyparsing_common:
+     signed_integer = (
+         Regex(r"[+-]?\d+")
+         .set_name("signed integer")
+-        .set_parse_action(convert_to_integer if PY_310_OR_LATER else token_map(int))
++        .set_parse_action(
++            convert_to_integer
++            if PY_310_OR_LATER
++            else token_map(int)
++        )
+     )
+     """expression that parses an integer with optional leading sign, converts to an int"""
+ 
+     fraction = (
+         signed_integer().set_parse_action(
+-            convert_to_float if PY_310_OR_LATER else token_map(float)
++            convert_to_float
++            if PY_310_OR_LATER
++            else token_map(float)
+         )
+         + "/"
+         + signed_integer().set_parse_action(
+-            convert_to_float if PY_310_OR_LATER else token_map(float)
++            convert_to_float
++            if PY_310_OR_LATER
++            else token_map(float)
+         )
+     ).set_name("fraction")
+     """fractional expression of an integer divided by an integer, converts to a float"""
+@@ -241,14 +253,22 @@ class pyparsing_common:
+     real = (
+         Regex(r"[+-]?(?:\d+\.\d*|\.\d+)")
+         .set_name("real number")
+-        .set_parse_action(convert_to_float if PY_310_OR_LATER else token_map(float))
++        .set_parse_action(
++            convert_to_float
++            if PY_310_OR_LATER
++            else token_map(float)
++        )
+     )
+     """expression that parses a floating point number, converts to a float"""
+ 
+     sci_real = (
+         Regex(r"[+-]?(?:\d+(?:[eE][+-]?\d+)|(?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?)")
+         .set_name("real number with scientific notation")
+-        .set_parse_action(convert_to_float if PY_310_OR_LATER else token_map(float))
++        .set_parse_action(
++            convert_to_float
++            if PY_310_OR_LATER
++            else token_map(float)
++        )
+     )
+     """expression that parses a floating point number with optional
+     scientific notation, converts to a float"""
+@@ -260,14 +280,22 @@ class pyparsing_common:
+     fnumber = (
+         Regex(r"[+-]?\d+\.?\d*(?:[eE][+-]?\d+)?")
+         .set_name("fnumber")
+-        .set_parse_action(convert_to_float if PY_310_OR_LATER else token_map(float))
++        .set_parse_action(
++            convert_to_float
++            if PY_310_OR_LATER
++            else token_map(float)
++        )
+     )
+     """any int or real number, always converts to a float"""
+ 
+     ieee_float = (
+         Regex(r"(?i:[+-]?(?:(?:\d+\.?\d*(?:e[+-]?\d+)?)|nan|inf(?:inity)?))")
+         .set_name("ieee_float")
+-        .set_parse_action(convert_to_float if PY_310_OR_LATER else token_map(float))
++        .set_parse_action(
++            convert_to_float
++            if PY_310_OR_LATER
++            else token_map(float)
++        )
+     )
+     """any floating-point literal (int, real number, infinity, or NaN), converts to a float"""
+ 
+@@ -397,14 +425,11 @@ class pyparsing_common:
+         minute = int(t.minute or 0)
+         second = float(t.second or 0)
+         try:
+-            # Add the fractional seconds via timedelta so a value that rounds up
+-            # to a full second (e.g. "...59.9999995") carries into the next second
+-            # instead of overflowing datetime's 0..999999 microsecond argument.
+-            return datetime(year, month, day, hour, minute, int(second)) + timedelta(
+-                microseconds=round((second % 1) * 1_000_000)
++            return datetime(
++                year, month, day, hour, minute, int(second), int((second % 1) * 1000)
+             )
+         except ValueError as ve:
+-            raise ParseException(s, l, f"Invalid date/time: {ve}").with_traceback(
++            raise ParseException(t, l, f"Invalid date/time: {ve}").with_traceback(
+                 ve.__traceback__
+             ) from None
+ 
+diff --git a/pyparsing/core.py b/pyparsing/core.py
+index fa1536b..af9b3ab 100644
+--- a/pyparsing/core.py
++++ b/pyparsing/core.py
+@@ -354,27 +354,15 @@ def condition_as_parse_action(
+     return pa
+ 
+ 
+-# control characters escaped so they can't corrupt the printed debug line
+-# (for example a stray '\r' would otherwise return the cursor to column 0)
+-_debug_control_char_map = {c: repr(chr(c))[1:-1] for c in (*range(0x20), 0x7F)}
+-
+-
+ def _default_start_debug_action(
+     instring: str, loc: int, expr: ParserElement, cache_hit: bool = False
+ ):
+     cache_hit_str = "*" if cache_hit else ""
+-    current_col = col(loc, instring)
+-    current_line = line(loc, instring)
+-    escaped_line = current_line.translate(_debug_control_char_map)
+-    # keep the caret under the match location after escaping widens the line
+-    caret_col = (
+-        len(current_line[: current_col - 1].translate(_debug_control_char_map)) + 1
+-    )
+     print(
+         (
+-            f"{cache_hit_str}Match {expr} at loc {loc}({lineno(loc, instring)},{current_col})\n"
+-            f"  {escaped_line}\n"
+-            f"  {'^':>{caret_col}}"
++            f"{cache_hit_str}Match {expr} at loc {loc}({lineno(loc, instring)},{col(loc, instring)})\n"
++            f"  {line(loc, instring)}\n"
++            f"  {'^':>{col(loc, instring)}}"
+         )
+     )
+ 
+@@ -987,21 +975,13 @@ class ParserElement(ABC):
+                             raise exc from parse_action_exc
+ 
+                         if tokens is not None and tokens is not ret_tokens:
+-                            if isinstance(tokens, (ParseResults, list)) or tokens == ():
+-                                ret_tokens = ParseResults(
+-                                    tokens,
+-                                    self.resultsName,
+-                                    aslist=self.saveAsList
+-                                    and isinstance(tokens, (ParseResults, list)),
+-                                    modal=self.modalResults,
+-                                )
+-                            else:
+-                                ret_tokens = ParseResults(
+-                                    [tokens],
+-                                    self.resultsName,
+-                                    aslist=False,
+-                                    modal=self.modalResults,
+-                                )
++                            ret_tokens = ParseResults(
++                                tokens,
++                                self.resultsName,
++                                aslist=self.saveAsList
++                                and isinstance(tokens, (ParseResults, list)),
++                                modal=self.modalResults,
++                            )
+                 except Exception as err:
+                     # print "Exception raised in user parse action:", err
+                     if self.debugActions.debug_fail:
+@@ -1018,21 +998,13 @@ class ParserElement(ABC):
+                         raise exc from parse_action_exc
+ 
+                     if tokens is not None and tokens is not ret_tokens:
+-                        if isinstance(tokens, (ParseResults, list)) or tokens == ():
+-                            ret_tokens = ParseResults(
+-                                tokens,
+-                                self.resultsName,
+-                                aslist=self.saveAsList
+-                                and isinstance(tokens, (ParseResults, list)),
+-                                modal=self.modalResults,
+-                            )
+-                        else:
+-                            ret_tokens = ParseResults(
+-                                [tokens],
+-                                self.resultsName,
+-                                aslist=False,
+-                                modal=self.modalResults,
+-                            )
++                        ret_tokens = ParseResults(
++                            tokens,
++                            self.resultsName,
++                            aslist=self.saveAsList
++                            and isinstance(tokens, (ParseResults, list)),
++                            modal=self.modalResults,
++                        )
+         if debugging:
+             # print("Matched", self, "->", ret_tokens.as_list())
+             if self.debugActions.debug_match:
+@@ -1771,31 +1743,20 @@ class ParserElement(ABC):
+             return And([])
+ 
+         if optElements:
+-            # Build the optional tail as a bounded ``ZeroOrMore`` instead of a
+-            # deeply nested ``Opt(self + Opt(self + ...))`` chain. The nested
+-            # form recursed ``optElements`` levels deep, which raised
+-            # RecursionError for large upper bounds (e.g. ``expr[..., 1000]``)
+-            # -- see issue #332. ``ZeroOrMore(..., max=optElements)`` is a flat
+-            # loop that still *exits early* (it stops at the first non-match,
+-            # just like the recursive form), so it preserves the original
+-            # early-exit behavior while no longer scaling the call stack with
+-            # the upper bound.
+-            #
+-            # A single optional element stays ``Opt``. A named ``ZeroOrMore``
+-            # always stores a list, so ``expr[0, 1]("name")`` would no longer
+-            # match a named ``Opt`` (issue #674).
+-            if optElements == 1:
+-                optionalTail = Opt(self)
+-            else:
+-                optionalTail = ZeroOrMore(self, max=optElements)
++
++            def makeOptionalList(n):
++                if n > 1:
++                    return Opt(self + makeOptionalList(n - 1))
++                else:
++                    return Opt(self)
+ 
+             if minElements:
+                 if minElements == 1:
+-                    ret = self + optionalTail
++                    ret = self + makeOptionalList(optElements)
+                 else:
+-                    ret = And([self] * minElements) + optionalTail
++                    ret = And([self] * minElements) + makeOptionalList(optElements)
+             else:
+-                ret = optionalTail
++                ret = makeOptionalList(optElements)
+         else:
+             if minElements == 1:
+                 ret = self
+@@ -3392,6 +3353,8 @@ class Word(Token):
+         throw_exception = False
+         if loc - start < self.minLen:
+             throw_exception = True
++        elif self.maxSpecified and loc < instrlen and instring[loc] in body_chars:
++            throw_exception = True
+         elif self.asKeyword and (
+             (start > 0 and instring[start - 1] in body_chars)
+             or (loc < instrlen and instring[loc] in body_chars)
+@@ -3740,16 +3703,17 @@ class QuotedString(Token):
+         )
+         quote_char = quoteChar or quote_char
+ 
+-        # reject empty or whitespace-only quote chars, but preserve any
+-        # whitespace that is part of a valid quote delimiter (e.g. a leading
+-        # newline in a multiline quote such as "\n;")
+-        if not quote_char.strip():
++        # remove white space from quote chars
++        quote_char = quote_char.strip()
++        if not quote_char:
+             raise ValueError("quote_char cannot be the empty string")
+ 
+         if end_quote_char is None:
+             end_quote_char = quote_char
+-        elif not end_quote_char.strip():
+-            raise ValueError("end_quote_char cannot be the empty string")
++        else:
++            end_quote_char = end_quote_char.strip()
++            if not end_quote_char:
++                raise ValueError("end_quote_char cannot be the empty string")
+ 
+         self.quote_char: str = quote_char
+         self.quote_char_len: int = len(quote_char)
+@@ -3775,11 +3739,13 @@ class QuotedString(Token):
+             inner_pattern.append(rf"(?:{re.escape(esc_char)}.)")
+ 
+         if len(self.end_quote_char) > 1:
+-            # only the first char of the end quote needs the lookahead; adding longer
+-            # end quote prefixes as alternatives makes the content ambiguous, and an
+-            # unterminated string then backtracks exponentially
+             inner_pattern.append(
+-                f"(?:{re.escape(self.end_quote_char[0])}(?!{re.escape(self.end_quote_char[1:])}))"
++                "(?:"
++                + "|".join(
++                    f"(?:{re.escape(self.end_quote_char[:i])}(?!{re.escape(self.end_quote_char[i:])}))"
++                    for i in range(len(self.end_quote_char) - 1, 0, -1)
++                )
++                + ")"
+             )
+ 
+         if self.multiline:
+@@ -3808,7 +3774,7 @@ class QuotedString(Token):
+             if self.convert_whitespace_escapes:
+                 self.unquote_scan_re = re.compile(
+                     rf"({'|'.join(re.escape(k) for k in self.ws_map)})"
+-                    rf"|(\\[0-7]{{3}}|\\0|\\x[0-9a-fA-F]{{2}}|\\u[0-9a-fA-F]{{4}})"
++                    rf"|(\\[0-7]{3}|\\0|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4})"
+                     rf"|({re.escape(self.esc_char)}.)"
+                     rf"|(\n|.)",
+                     flags=self.re_flags,
+@@ -5072,24 +5038,19 @@ class Each(ParseExpression):
+             opt2 = [
+                 e
+                 for e in self.exprs
+-                if e.mayReturnEmpty and not isinstance(e, (Opt, Regex, _MultipleMatch))
++                if e.mayReturnEmpty and not isinstance(e, (Opt, Regex, ZeroOrMore))
+             ]
+             self.optionals = opt1 + opt2
+-            multiple_exprs = [e for e in self.exprs if isinstance(e, _MultipleMatch)]
+-            # Reused unnamed expressions still need separate repetition limits.
+             self.multioptionals = [
+-                e.expr.copy().set_results_name(e.resultsName, list_all_matches=True)
+-                for e in multiple_exprs
++                e.expr.set_results_name(e.resultsName, list_all_matches=True)
++                for e in self.exprs
++                if isinstance(e, _MultipleMatch)
+             ]
+             self.multirequired = [
+-                child
+-                for wrapper, child in zip(multiple_exprs, self.multioptionals)
+-                if isinstance(wrapper, OneOrMore)
++                e.expr.set_results_name(e.resultsName, list_all_matches=True)
++                for e in self.exprs
++                if isinstance(e, OneOrMore)
+             ]
+-            self.multimax_counts = {
+-                id(child): wrapper.max_count
+-                for wrapper, child in zip(multiple_exprs, self.multioptionals)
+-            }
+             self.required = [
+                 e for e in self.exprs if not isinstance(e, (Opt, ZeroOrMore, OneOrMore))
+             ]
+@@ -5100,26 +5061,16 @@ class Each(ParseExpression):
+         tmpReqd = self.required[:]
+         tmpOpt = self.optionals[:]
+         multis = self.multioptionals[:]
+-        remaining_counts = self.multimax_counts.copy()
+         matchOrder: list[ParserElement] = []
+ 
+         keepMatching = True
+         failed: list[ParserElement] = []
+         fatals: list[ParseFatalException] = []
+         while keepMatching:
+-            tmpExprs = tmpReqd + tmpOpt
+-            if tmpReqd and self.multirequired:
+-                # A required repetition also appears in multis; try it only once.
+-                required_ids = {id(e) for e in tmpReqd}
+-                tmpExprs.extend(e for e in multis if id(e) not in required_ids)
+-            else:
+-                tmpExprs += multis
++            tmpExprs = tmpReqd + tmpOpt + multis
+             failed.clear()
+             fatals.clear()
+             for e in tmpExprs:
+-                if remaining_counts.get(id(e)) == 0:
+-                    failed.append(e)
+-                    continue
+                 try:
+                     tmpLoc = e.try_parse(instring, tmpLoc, raise_fatal=True)
+                 except ParseFatalException as pfe:
+@@ -5131,12 +5082,6 @@ class Each(ParseExpression):
+                     failed.append(e)
+                 else:
+                     matchOrder.append(self.opt1map.get(id(e), e))
+-                    remaining = remaining_counts.get(id(e))
+-                    if remaining is not None:
+-                        remaining -= 1
+-                        remaining_counts[id(e)] = remaining
+-                        if remaining == 0:
+-                            multis = [m for m in multis if m is not e]
+                     if e in tmpReqd:
+                         tmpReqd.remove(e)
+                     elif e in tmpOpt:
+@@ -5705,7 +5650,6 @@ class _MultipleMatch(ParseElementEnhance):
+         self,
+         expr: Union[str, ParserElement],
+         stop_on: typing.Optional[Union[ParserElement, str]] = None,
+-        max: typing.Optional[int] = None,
+         **kwargs,
+     ) -> None:
+         stopOn: typing.Optional[Union[ParserElement, str]] = deprecate_argument(
+@@ -5713,11 +5657,8 @@ class _MultipleMatch(ParseElementEnhance):
+         )
+ 
+         super().__init__(expr)
+-        if max is not None and max <= 0:
+-            raise ValueError("max must be greater than 0")
+         stopOn = stopOn or stop_on
+         self.saveAsList = True
+-        self.max_count = max
+         ender = stopOn
+         if isinstance(ender, str_type):
+             ender = self._literalStringClass(ender)
+@@ -5744,10 +5685,9 @@ class _MultipleMatch(ParseElementEnhance):
+         if check_ender:
+             try_not_ender(instring, loc)
+         loc, tokens = self_expr_parse(instring, loc, do_actions)
+-        match_count = 1
+         try:
+             hasIgnoreExprs = not not self.ignoreExprs
+-            while self.max_count is None or match_count < self.max_count:
++            while 1:
+                 if check_ender:
+                     try_not_ender(instring, loc)
+                 if hasIgnoreExprs:
+@@ -5756,7 +5696,6 @@ class _MultipleMatch(ParseElementEnhance):
+                     preloc = loc
+                 loc, tmptokens = self_expr_parse(instring, preloc, do_actions)
+                 tokens += tmptokens
+-                match_count += 1
+         except (ParseException, IndexError):
+             pass
+ 
+@@ -5851,12 +5790,11 @@ class ZeroOrMore(_MultipleMatch):
+         self,
+         expr: Union[str, ParserElement],
+         stop_on: typing.Optional[Union[ParserElement, str]] = None,
+-        max: typing.Optional[int] = None,
+         **kwargs,
+     ) -> None:
+         stopOn: Union[ParserElement, str] = deprecate_argument(kwargs, "stopOn", None)
+ 
+-        super().__init__(expr, stop_on=stopOn or stop_on, max=max)
++        super().__init__(expr, stop_on=stopOn or stop_on)
+         self._may_return_empty = True
+ 
+     def parseImpl(self, instring, loc, do_actions=True) -> ParseImplReturnType:
+@@ -6971,19 +6909,19 @@ def autoname_elements() -> None:
+             var.set_name(name)
+ 
+ 
+-dbl_quoted_string = (
+-    Regex(r'"(?:[^"\n\r\\]|(?:"")|(?:\\(?:[^x]|x[0-9a-fA-F])))*"')
++dbl_quoted_string = Combine(
++    Regex(r'"(?:[^"\n\r\\]|(?:"")|(?:\\(?:[^x]|x[0-9a-fA-F]+)))*') + '"'
+ ).set_name("string enclosed in double quotes")
+ 
+-sgl_quoted_string = Regex(
+-    r"'(?:[^'\n\r\\]|(?:'')|(?:\\(?:[^x]|x[0-9a-fA-F])))*'"
++sgl_quoted_string = Combine(
++    Regex(r"'(?:[^'\n\r\\]|(?:'')|(?:\\(?:[^x]|x[0-9a-fA-F]+)))*") + "'"
+ ).set_name("string enclosed in single quotes")
+ 
+ quoted_string = Combine(
+-    Regex(r'"(?:[^"\n\r\\]|(?:"")|(?:\\(?:[^x]|x[0-9a-fA-F])))*"').set_name(
++    (Regex(r'"(?:[^"\n\r\\]|(?:"")|(?:\\(?:[^x]|x[0-9a-fA-F]+)))*') + '"').set_name(
+         "double quoted string"
+     )
+-    | Regex(r"'(?:[^'\n\r\\]|(?:'')|(?:\\(?:[^x]|x[0-9a-fA-F])))*'").set_name(
++    | (Regex(r"'(?:[^'\n\r\\]|(?:'')|(?:\\(?:[^x]|x[0-9a-fA-F]+)))*") + "'").set_name(
+         "single quoted string"
+     )
+ ).set_name("quoted string using single or double quotes")
+@@ -6991,16 +6929,16 @@ quoted_string = Combine(
+ # XXX: Is there some way to make this show up in API docs?
+ # .. versionadded:: 3.1.0
+ python_quoted_string = Combine(
+-    Regex(r'"""(?:[^"\\]|"(?!"")|\\.)*"""', flags=re.MULTILINE).set_name(
++    (Regex(r'"""(?:[^"\\]|""(?!")|"(?!"")|\\.)*', flags=re.MULTILINE) + '"""').set_name(
+         "multiline double quoted string"
+     )
+-    ^ Regex(r"'''(?:[^'\\]|'(?!'')|\\.)*'''", flags=re.MULTILINE).set_name(
+-        "multiline single quoted string"
+-    )
+-    ^ Regex(r'"(?:[^"\n\r\\]|(?:\\(?:[^x]|x[0-9a-fA-F])))*"').set_name(
++    ^ (
++        Regex(r"'''(?:[^'\\]|''(?!')|'(?!'')|\\.)*", flags=re.MULTILINE) + "'''"
++    ).set_name("multiline single quoted string")
++    ^ (Regex(r'"(?:[^"\n\r\\]|(?:\\")|(?:\\(?:[^x]|x[0-9a-fA-F]+)))*') + '"').set_name(
+         "double quoted string"
+     )
+-    ^ Regex(r"'(?:[^'\n\r\\]|(?:\\(?:[^x]|x[0-9a-fA-F])))*'").set_name(
++    ^ (Regex(r"'(?:[^'\n\r\\]|(?:\\')|(?:\\(?:[^x]|x[0-9a-fA-F]+)))*") + "'").set_name(
+         "single quoted string"
+     )
+ ).set_name("Python quoted string")
+diff --git a/pyparsing/diagram/__init__.py b/pyparsing/diagram/__init__.py
+index 8b35cd5..b8baa47 100644
+--- a/pyparsing/diagram/__init__.py
++++ b/pyparsing/diagram/__init__.py
+@@ -44,7 +44,7 @@ jinja2_template_source = """\
+         <h1 class="railroad-heading" id="{{ diagram.bookmark }}">{{ diagram.title }}</h1>
+         <div class="railroad-description">{{ diagram.text }}</div>
+         <div class="railroad-svg">
+-            {{ diagram.svg | safe }}
++            {{ diagram.svg }}
+         </div>
+     </div>
+ {% endfor %}
+@@ -54,10 +54,7 @@ jinja2_template_source = """\
+ {% endif %}
+ """
+ 
+-# autoescape the diagram titles and descriptions, which come from parser element
+-# names; the svg is markup generated by railroad, and head and body are HTML
+-# passed in by the caller, so those stay marked safe
+-template = Template(jinja2_template_source, autoescape=True)
++template = Template(jinja2_template_source)
+ 
+ 
+ _bookmark_lookup = {}
+diff --git a/pyparsing/helpers.py b/pyparsing/helpers.py
+index fffed41..c88e543 100644
+--- a/pyparsing/helpers.py
++++ b/pyparsing/helpers.py
+@@ -151,57 +151,23 @@ def match_previous_expr(expr: ParserElement) -> ParserElement:
+     in ``"1:10"``; the expressions are evaluated first, and then
+     compared, so ``"1"`` is compared with ``"10"``. Do *not* use
+     with packrat parsing enabled.
+-
+-    Matches may be nested, so that an inner match is paired with the
+-    nearest enclosing occurrence of ``expr``:
+-
+-    .. testcode::
+-
+-       tag_name = Word(alphas)
+-       open_tag = "<" + tag_name + ">"
+-       close_tag = "</" + match_previous_expr(tag_name) + ">"
+-
+-    will match ``"<a><b></b></a>"``, but not ``"<a><b></a></b>"``.
+     """
+     rep = Forward()
+     e2 = expr.copy()
+     rep <<= e2
+ 
+-    # stack of (location, tokens) for matches of expr not yet paired with a
+-    # match of rep, innermost last
+-    match_stack: list[tuple[int, list]] = []
+-    last_match: typing.Optional[tuple[int, list]] = None
+-
+     def copy_token_to_repeater(s, l, t):
+-        nonlocal last_match
++        match_tokens = _flatten(t.as_list())
+ 
+-        # entries at or after this location belong to a branch that was
+-        # abandoned on backtracking, and can never be paired
+-        while match_stack and match_stack[-1][0] >= l:
+-            match_stack.pop()
+-        match_stack.append((l, _flatten(t.as_list())))
+-        last_match = None
+-
+-    def must_match_these_tokens(s, l, t):
+-        nonlocal last_match
+-
+-        these_tokens = _flatten(t.as_list())
+-
+-        # a memoizing parser may run this action more than once for the
+-        # same match, which must not consume a second stack entry
+-        if last_match == (l, these_tokens):
+-            return
+-
+-        if not match_stack:
+-            raise ParseException(s, l, "no previous expression to match")
++        def must_match_these_tokens(s, l, t):
++            these_tokens = _flatten(t.as_list())
++            if these_tokens != match_tokens:
++                raise ParseException(
++                    s, l, f"Expected {match_tokens}, found{these_tokens}"
++                )
+ 
+-        match_tokens = match_stack[-1][1]
+-        if these_tokens != match_tokens:
+-            raise ParseException(s, l, f"Expected {match_tokens}, found{these_tokens}")
+-        match_stack.pop()
+-        last_match = (l, these_tokens)
++        e2.add_parse_action(must_match_these_tokens, call_during_try=True)
+ 
+-    e2.add_parse_action(must_match_these_tokens, call_during_try=True)
+     expr.add_parse_action(copy_token_to_repeater, call_during_try=True)
+     rep.set_name(f"(prev) {expr}")
+     return rep
+diff --git a/pyparsing/results.py b/pyparsing/results.py
+index ac313d4..5517346 100644
+--- a/pyparsing/results.py
++++ b/pyparsing/results.py
+@@ -547,8 +547,6 @@ class ParseResults:
+         return ret
+ 
+     def __iadd__(self, other: ParseResults) -> ParseResults:
+-        if not isinstance(other, ParseResults):
+-            return NotImplemented
+         if not other:
+             return self
+ 
+diff --git a/pyparsing/util.py b/pyparsing/util.py
+index 565ff7f..880d7bf 100644
+--- a/pyparsing/util.py
++++ b/pyparsing/util.py
+@@ -360,7 +360,7 @@ def make_compressed_re(
+     _level: int = 1,
+ ) -> str:
+     """
+-    Create a regular expression string from an iterable of words, collapsing by common
++    Create a regular expression string from a list of words, collapsing by common
+     prefixes and optional suffixes.
+ 
+     Calls itself recursively to build nested sublists for each group of suffixes
+@@ -374,9 +374,6 @@ def make_compressed_re(
+         else:
+             yield namelist[0][0], [namelist[0][1:]]
+ 
+-    # Materialize and dedupe before inspecting possibly single-use iterables.
+-    word_list = list({}.fromkeys(word_list))
+-
+     if _level == 1:
+         if not word_list:
+             raise ValueError("no words given to make_compressed_re()")
+@@ -388,6 +385,9 @@ def make_compressed_re(
+         if not word_list:
+             return ""
+ 
++    # dedupe the word list
++    word_list = list({}.fromkeys(word_list))
++
+     if max_level == 0:
+         if any(len(wd) > 1 for wd in word_list):
+             return "|".join(
+diff --git a/tests/test_diagram.py b/tests/test_diagram.py
+index 8a79566..0e379a2 100644
+--- a/tests/test_diagram.py
++++ b/tests/test_diagram.py
+@@ -215,24 +215,6 @@ class TestRailroadDiagrams(unittest.TestCase):
+             railroad_diag[1].diagram.items[1].item.items[1], railroad.NonTerminal
+         )
+ 
+-    def test_element_names_escaped_in_diagram_html(self):
+-        # element names are HTML-escaped so a name containing markup cannot
+-        # break out of the heading it is rendered in
+-        payload = "</h1><script>alert(1)</script><h1>"
+-        grammar = pp.Word(pp.alphas).set_name(payload)
+-
+-        diag_strio = StringIO()
+-        grammar.create_diagram(output_html=diag_strio)
+-        diag_str = diag_strio.getvalue()
+-
+-        self.assertNotIn(payload, diag_str)
+-        self.assertNotIn("<script>", diag_str)
+-        self.assertIn(
+-            "&lt;/h1&gt;&lt;script&gt;alert(1)&lt;/script&gt;&lt;h1&gt;", diag_str
+-        )
+-        # the generated svg is still emitted as markup
+-        self.assertIn("<svg", diag_str)
+-
+     def test_kwargs_pass_thru_create_diagram(self):
+         from io import StringIO
+ 
+diff --git a/tests/test_unit.py b/tests/test_unit.py
+index f686a53..e07460a 100644
+--- a/tests/test_unit.py
++++ b/tests/test_unit.py
+@@ -1456,31 +1456,6 @@ class Test02_WithoutPackrat(ppt.TestParseResultsAsserts, TestCase):
+                 print()
+         # fmt: on
+ 
+-    def testQuotedStringOctalHexUnicodeEscapes(self):
+-        # test for Issue #679: octal, \x and \u escape translation broken
+-        # by f-string bug in unquote_scan_re construction
+-        # fmt: off
+-        backslash = chr(92)
+-        test_cases = [
+-            # (test_string, expected_result)
+-            (f'"{backslash}101"', "A"),           # octal escape \101 = 'A'
+-            (f'"{backslash}000"', "\x00"),        # null escape \000
+-            (f'"{backslash}x41"', "A"),           # hex escape \x41 = 'A'
+-            (f'"{backslash}u0041"', "A"),         # unicode escape \u0041 = 'A'
+-            (f'"{backslash}101{backslash}x42{backslash}u0043"',
+-             "ABC"),                              # combined escapes
+-        ]
+-        # fmt: on
+-        for test_string, expected in test_cases:
+-            with self.subTest(test_string=test_string, expected=expected):
+-                qs_expr = pp.QuotedString(
+-                    quote_char='"',
+-                    esc_char='\\',
+-                    unquote_results=True,
+-                    convert_whitespace_escapes=True,
+-                )
+-                result = qs_expr.parse_string(test_string)
+-                self.assertEqual(expected, result[0])
+ 
+     def testPythonQuotedStrings(self):
+         # fmt: off
+@@ -1518,40 +1493,6 @@ class Test02_WithoutPackrat(ppt.TestParseResultsAsserts, TestCase):
+         self.assertTrue(success1 and success2, "Python quoted string matching failure")
+         # fmt: on
+ 
+-    def testQuotedStringUnterminatedBacktracking(self):
+-        # overlapping alternatives in the quoted string regexes made an unterminated
+-        # string backtrack exponentially; each of these took several seconds or more
+-        from time import perf_counter
+-
+-        hex_escapes = "\\xaaaaaaaa" * 9
+-        for expr, instring in (
+-            (pp.dbl_quoted_string, '"' + hex_escapes),
+-            (pp.sgl_quoted_string, "'" + hex_escapes),
+-            (pp.quoted_string, '"' + hex_escapes),
+-            (pp.python_quoted_string, '"' + hex_escapes),
+-            (pp.python_quoted_string, '"' + '\\"' * 26),
+-            (pp.python_quoted_string, '"""' + '""a' * 26),
+-            (pp.python_quoted_string, "'''" + "''a" * 26),
+-            (pp.QuotedString('"""', multiline=True), '"""' + '""a' * 25),
+-            (pp.QuotedString("<!--", end_quote_char="-->"), "<!--" + "--a" * 25),
+-        ):
+-            with self.subTest(expr=expr, instring=instring):
+-                start = perf_counter()
+-                with self.assertRaises(pp.ParseException):
+-                    expr.parse_string(instring, parse_all=True)
+-                self.assertLess(perf_counter() - start, 1.0)
+-
+-        self.assertParseAndCheckList(
+-            pp.quoted_string, '"\\xaaaaaaaa\\x41"', ['"\\xaaaaaaaa\\x41"']
+-        )
+-        # a multi-character end quote also ends the string at its first occurrence
+-        self.assertEqual(
+-            [[" a -"]],
+-            pp.QuotedString("<!--", end_quote_char="-->")
+-            .search_string("<!-- a ---> b -->")
+-            .as_list(),
+-        )
+-
+     def testCaselessOneOf(self):
+         caseless1 = pp.one_of("d a b c aA B A C", caseless=True)
+         caseless1str = str(caseless1)
+@@ -2285,32 +2226,6 @@ class Test02_WithoutPackrat(ppt.TestParseResultsAsserts, TestCase):
+         self.assertParseAndCheckList(qs, "*///*", ["/"])
+         self.assertParseAndCheckList(qs, "*////*", ["//"])
+ 
+-    def testQuotedStringWithWhitespaceInQuoteChars(self):
+-        # Issue #492 - a leading/trailing whitespace character that is part of a
+-        # multi-character quote delimiter (such as a newline in "\n;") must not
+-        # be stripped away, which previously collapsed the delimiter to ";".
+-        with ppt.reset_pyparsing_context():
+-            pp.ParserElement.set_default_whitespace_chars("")
+-            newline_quote = pp.QuotedString("\n;", multiline=True)
+-            self.assertParseAndCheckList(
+-                newline_quote, "\n;Hi \n mum!\n;", ["Hi \n mum!"]
+-            )
+-            self.assertEqual(
+-                [["Hi \n mum!"]],
+-                newline_quote.search_string("lsjdf \n;Hi \n mum!\n; sldjf").as_list(),
+-            )
+-            self.assertEqual(
+-                [["Hi \n m;um!"]],
+-                newline_quote.search_string("lsjdf \n;Hi \n m;um!\n; sldjf").as_list(),
+-            )
+-
+-        # a fully whitespace (or empty) quote_char is still rejected
+-        for bad_quote in ("", "   ", "\n"):
+-            with self.assertRaises(ValueError):
+-                pp.QuotedString(bad_quote)
+-            with self.assertRaises(ValueError):
+-                pp.QuotedString('"', end_quote_char=bad_quote)
+-
+     def testRepeater(self):
+         if ParserElement._packratEnabled or ParserElement._left_recursion_enabled:
+             print("skipping this test, not compatible with memoization")
+@@ -2619,71 +2534,6 @@ class Test02_WithoutPackrat(ppt.TestParseResultsAsserts, TestCase):
+                 ):
+                     expr.parse_string(tst)
+ 
+-    def testRepeaterNested(self):
+-        """test match_previous_expr with nested and repeated matches"""
+-
+-        if ParserElement._packratEnabled or ParserElement._left_recursion_enabled:
+-            print("skipping this test, not compatible with memoization")
+-            return
+-
+-        LBRACE, RBRACE, SLASH = map(pp.Suppress, "{}/")
+-        tag_name = pp.Word(pp.alphanums + "_")
+-        open_tag = LBRACE + tag_name + RBRACE
+-        close_tag = LBRACE + SLASH + pp.match_previous_expr(tag_name) + RBRACE
+-
+-        content = pp.Forward()
+-        content <<= (open_tag + pp.Group(content) + close_tag) | pp.Word(pp.alphas)
+-
+-        tests = [
+-            ("{a}xx{/a}", True),
+-            ("{a}{b}xx{/b}{/a}", True),
+-            ("{a}{b}{c}xx{/c}{/b}{/a}", True),
+-            ("{a}{b}xx{/a}{/b}", False),
+-            ("{a}{b}xx{/b}{/c}", False),
+-            ("{a}xx{/b}", False),
+-        ]
+-
+-        for tst, expected in tests:
+-            if expected:
+-                content.parse_string(tst, parse_all=True)
+-            else:
+-                with self.assertRaisesParseException(
+-                    msg=f"Failed nested repeater test, expected fail: {tst=}"
+-                ):
+-                    content.parse_string(tst, parse_all=True)
+-
+-    def testRepeaterReusedParser(self):
+-        """test match_previous_expr matches repeatedly, and after a failed parse"""
+-
+-        if ParserElement._packratEnabled or ParserElement._left_recursion_enabled:
+-            print("skipping this test, not compatible with memoization")
+-            return
+-
+-        first = pp.Word(pp.alphas)
+-        second = pp.match_previous_expr(first)
+-        expr = first + pp.Suppress(":") + second
+-
+-        # repeated matches within a single parse
+-        self.assertParseAndCheckList(
+-            pp.OneOrMore(expr), "a:a b:b c:c", ["a", "a", "b", "b", "c", "c"]
+-        )
+-
+-        # a mismatch must not poison later parses of the same expression
+-        tests = [("d:d", True), ("e:f", False), ("g:g", True)]
+-        for tst, expected in tests:
+-            if expected:
+-                self.assertParseAndCheckList(
+-                    expr,
+-                    tst,
+-                    tst.split(":"),
+-                    msg=f"Failed reused repeater test, expected pass: {tst=}",
+-                )
+-            else:
+-                with self.assertRaisesParseException(
+-                    msg=f"Failed reused repeater test, expected fail: {tst=}"
+-                ):
+-                    expr.parse_string(tst, parse_all=True)
+-
+     def testSetNameToStrAndNone(self):
+         wd = pp.Word(pp.alphas)
+         with self.subTest():
+@@ -3482,45 +3332,8 @@ class Test02_WithoutPackrat(ppt.TestParseResultsAsserts, TestCase):
+             msg=f"Failed accessing named results containing a tuple, got {res.Achar!r}",
+         )
+ 
+-    def testParseActionReturningNonListType(self):
+-        import copy
+ 
+-        # from Issue #401
+-        for test_value in [
+-            (1, 2, 3),
+-            {1, 2, 3},
+-            {"a": 1},
+-            collections.defaultdict(str),
+-            "123",
+-            0,
+-        ]:
+-            with self.subTest(f"value = {test_value!r}"):
+-                expected = copy.copy(test_value)
+-                expr = pp.Empty()("name").add_parse_action(lambda: test_value)
+-                result = expr.parse_string("")
+-                print(result.dump())
+-                self.assertParseResultsEquals(
+-                    result,
+-                    expected_list=[expected],
+-                    expected_dict={"name": expected},
+-                )
+ 
+-    def testParseActionReturningEmptySequence(self):
+-        # () and [] are null values, and clear the results name (Issue #401)
+-        for test_value in ((), []):
+-            with self.subTest(f"value = {test_value!r}"):
+-                expr = pp.Empty()("name").add_parse_action(lambda: test_value)
+-                result = expr.parse_string("")
+-                self.assertNotIn("name", result)
+-
+-    def testParseActionReturningList(self):
+-        # a returned list still spreads into the token list, so the results name
+-        # gets its first element - unchanged by #640, see Issue #401
+-        expr = pp.Empty()("name").add_parse_action(lambda: [1, 2, 3])
+-        result = expr.parse_string("")
+-        self.assertParseResultsEquals(
+-            result, expected_list=[1, 2, 3], expected_dict={"name": 1}
+-        )
+ 
+     def testParserElementAddOperatorWithOtherTypes(self):
+         """test the overridden "+" operator with other data types"""
+@@ -3686,75 +3499,7 @@ class Test02_WithoutPackrat(ppt.TestParseResultsAsserts, TestCase):
+                     "3",
+                 )
+ 
+-    def testSingleOptionalRepetitionKeepsScalarResultsName(self):
+-        """issue #674 - one optional repetition is Opt, not a one-item list."""
+-        word = pp.Word(pp.nums)
+-        self.assertEqual(word[0, 1]("a").parse_string("5").as_dict(), {"a": "5"})
+-        self.assertEqual(word[0, 1]("a").parse_string("").as_dict(), {})
+-        self.assertEqual((word * (0, 1))("a").parse_string("5").as_dict(), {"a": "5"})
+-        self.assertEqual(word[..., 1]("a").parse_string("5").as_dict(), {"a": "5"})
+-        # More than one optional element stays a list (issue #332).
+-        self.assertEqual(word[0, 2]("a").parse_string("5").as_dict(), {"a": ["5"]})
+-        self.assertEqual(word[0, 2]("a").parse_string("").as_dict(), {"a": []})
+-
+-    def testBoundedRepetitionLargeUpperBound(self):
+-        """issue #332 - expr[..., upper_bound] (and expr * (0, upper_bound))
+-        with a large upper_bound must not raise RecursionError during
+-        construction or parsing.
+-        """
+-        # Lower the recursion limit so a deeply nested implementation would
+-        # fail deterministically, instead of depending on the host's default.
+-        with self.resetting_recursion_limit():
+-            sys.setrecursionlimit(300)
+-            # both the [...] shorthand and the explicit *(0, n) form
+-            expr_shorthand = pp.Literal("A")[..., 1000]
+-            expr_tuple = pp.Word(pp.nums) * (0, 1000)
+-
+-            # check for recursion during parsing
+-            expr_shorthand.parse_string("A " * 1000)
+-
+-        # construction must succeed
+-        self.assertIsNotNone(expr_shorthand)
+-        self.assertIsNotNone(expr_tuple)
+-
+-        # parsing a small input must succeed and yield the matched tokens
+-        test_string = "A A A A A"
+-        expected_list = test_string.split()
+-        self.assertParseAndCheckList(
+-            expr_shorthand, test_string, expected_list
+-        )
+-
+-        # the upper bound is still enforced (only 3 words allowed before num)
+-        with self.assertRaisesParseException():
+-            (pp.Word(pp.alphas)[..., 3] + pp.Word(pp.nums)).parse_string("a b c d 1")
+ 
+-    def testBoundedRepetitionLargeUpperBoundEarlyExit(self):
+-        """issue #332 - the optional tail of ``expr[..., upper_bound]`` must
+-        still *exit early* (like the original recursive implementation): once
+-        the repeated expression can no longer match, parsing must stop instead
+-        of attempting it for every remaining slot in the upper bound.
+-
+-        This guards against a regression where the tail was flattened into a
+-        list of independent ``Optional`` expressions, which always tried to
+-        match the repeated expression for all ``upper_bound`` slots.
+-        """
+-        def count_fails(*args):
+-            count_fails.fail_counter += 1
+-        count_fails.fail_counter = 0
+-
+-        A_expr = pp.Literal("A").set_fail_action(count_fails)
+-        expr = A_expr[..., 1000]
+-
+-        # input has a single match, so a correct early-exit implementation
+-        # must fail the repeated expression only once -- not
+-        # once per slot in the (large) upper bound.
+-        expr.parse_string("A")
+-        self.assertEqual(
+-            count_fails.fail_counter,
+-            1,
+-            "bounded repetition did not exit early; it attempted the"
+-            f" repeated expression {count_fails.fail_counter} times for a single match",
+-        )
+ 
+     def testParserElementMulByZero(self):
+         alpwd = pp.Word(pp.alphas)
+@@ -4094,24 +3839,6 @@ class Test02_WithoutPackrat(ppt.TestParseResultsAsserts, TestCase):
+         )
+         self.assertEqual(["m", "n"], list(reduced))
+ 
+-        # ParseResults += non-ParseResults -> TypeError (was AttributeError),
+-        # mirroring the __add__ contract above.
+-        pr_iadd = pp.ParseResults(["a", "b"])
+-        with self.assertRaises(
+-            TypeError,
+-            msg="ParseResults += int should raise TypeError, not AttributeError",
+-        ):
+-            pr_iadd += 1
+-        with self.assertRaises(
+-            TypeError,
+-            msg="ParseResults += list should raise TypeError, not AttributeError",
+-        ):
+-            pr_iadd += ["extra"]
+-
+-        # ParseResults += ParseResults still works
+-        pr_iadd += pp.ParseResults(["c"])
+-        self.assertEqual(["a", "b", "c"], list(pr_iadd))
+-
+     def testParseResultsClear(self):
+         """test simple case of ParseResults.clear()"""
+ 
+@@ -6289,24 +6016,6 @@ class Test02_WithoutPackrat(ppt.TestParseResultsAsserts, TestCase):
+                     ["A1234567890"[:exarg]],
+                 )
+ 
+-    def testWordMaxIndependentOfWhitespaceInCharset(self):
+-        # A Word constructed with an explicit `max` uses an internal regex
+-        # fast-path only when its character set contains no space; otherwise
+-        # it falls back to the char-by-char parseImpl. Both paths must agree:
+-        # `max` means "match at most `max` characters, leaving the remainder"
+-        # (see testWordMinMaxExactArgs and the "W:(0-9){1,3}" repr contract).
+-        for extra, path in [("", "regex fast-path"), (" ", "char-by-char path")]:
+-            with self.subTest(charset_extra=repr(extra), path=path):
+-                expr = pp.Word(pp.nums + extra, max=3)("field") + pp.Word(pp.nums)(
+-                    "rest"
+-                )
+-                self.assertParseAndCheckDict(
+-                    expr,
+-                    "0123456",
+-                    {"field": "012", "rest": "3456"},
+-                    "Failed to parse regex and non-regex parse_impl in Word consistently"
+-                )
+-
+     def testWordMin(self):
+         # failing tests
+         for min_val in range(3, 5):
+@@ -6665,28 +6374,6 @@ class Test02_WithoutPackrat(ppt.TestParseResultsAsserts, TestCase):
+             "failed to parse embedded numeric escapes",
+         )
+ 
+-    def testQuotedStringRawNumericEscapes(self):
+-        # Issue #679 - escape-sequence translation must see the raw
+-        # source text (the previous test expands the escapes in Python
+-        # before pyparsing does). The unquote regex is built from an
+-        # rf-string, so quantifiers must be written as {{n}}.
+-        quoted = pp.QuotedString('"', esc_char="\\")
+-        cases = [
+-            (r'"\101"', "A"),
+-            (r'"\x41"', "A"),
+-            (r'"\u0041"', "A"),
+-            (r'"\043"', "#"),
+-            (r'"\0"', "\0"),
+-        ]
+-        for src, expected in cases:
+-            with self.subTest(src=src):
+-                self.assertParseAndCheckList(
+-                    quoted,
+-                    src,
+-                    [expected],
+-                    f"failed to translate raw numeric escape {src!r}",
+-                )
+-
+     def testWordBoundaryExpressions(self):
+         ws = pp.WordStart()
+         we = pp.WordEnd()
+@@ -6942,110 +6629,6 @@ class Test02_WithoutPackrat(ppt.TestParseResultsAsserts, TestCase):
+                 result = spec.parse_string(test, parse_all=True)
+                 self.assertParseResultsEquals(result, expected_dict=expected_dict)
+ 
+-    def testEachWithBoundedMultipleMatch(self):
+-        for repeat, minimum in ((pp.ZeroOrMore, 0), (pp.OneOrMore, 1)):
+-            for maximum in (1, 2, 3):
+-                expr = repeat("a", max=maximum)("items") & pp.Literal("b")
+-                for count in range(maximum + 2):
+-                    for marker_index in range(count + 1):
+-                        text = "a" * marker_index + "b" + "a" * (count - marker_index)
+-                        with self.subTest(repeat=repeat, maximum=maximum, text=text):
+-                            if minimum <= count <= maximum:
+-                                result = expr.parse_string(text, parse_all=True)
+-                                self.assertEqual(list(text), result.as_list())
+-                                self.assertEqual(
+-                                    ["a"] * count, list(result.get("items", []))
+-                                )
+-                            else:
+-                                with self.assertRaises(pp.ParseException):
+-                                    expr.parse_string(text, parse_all=True)
+-
+-    def testEachWithMultipleBoundedMatches(self):
+-        expr = (
+-            pp.ZeroOrMore("a", max=2)("a_items")
+-            & pp.OneOrMore("b", max=1)("b_items")
+-            & "c"
+-        )
+-        for text, succeeds in (
+-            ("aabc", True),
+-            ("abca", True),
+-            ("cba", True),
+-            ("aaabc", False),
+-            ("abbc", False),
+-            ("aac", False),
+-            ("bc", True),
+-            ("abca", True),
+-        ):
+-            with self.subTest(text=text):
+-                if succeeds:
+-                    result = expr.parse_string(text, parse_all=True)
+-                    self.assertEqual(list(text), result.as_list())
+-                    self.assertEqual(
+-                        ["a"] * text.count("a"), list(result.get("a_items", []))
+-                    )
+-                    self.assertEqual(["b"], result["b_items"].as_list())
+-                else:
+-                    with self.assertRaises(pp.ParseException):
+-                        expr.parse_string(text, parse_all=True)
+-
+-    def testEachWithSharedBoundedMultipleMatch(self):
+-        for first_repeat in (pp.ZeroOrMore, pp.OneOrMore):
+-            for second_repeat in (pp.ZeroOrMore, pp.OneOrMore):
+-                shared = pp.Literal("a")
+-                expr = first_repeat(shared, max=2) & second_repeat(shared, max=1) & "b"
+-                independent = (
+-                    first_repeat(pp.Literal("a"), max=2)
+-                    & second_repeat(pp.Literal("a"), max=1)
+-                    & "b"
+-                )
+-                for text in ("aab", "aaab", "aba", "abaa"):
+-                    with self.subTest(
+-                        first=first_repeat, second=second_repeat, text=text
+-                    ):
+-                        self.assertEqual(
+-                            independent.parse_string(text, parse_all=True).as_list(),
+-                            expr.parse_string(text, parse_all=True).as_list(),
+-                        )
+-                with self.assertRaises(pp.ParseException):
+-                    expr.parse_string("aaaab", parse_all=True)
+-
+-    def testEachWithNullableBoundedMultipleMatch(self):
+-        for repeat in (pp.ZeroOrMore, pp.OneOrMore):
+-            for maximum in (1, 2):
+-                for child in (pp.Opt("a"), pp.Regex("a?")):
+-                    expr = repeat(child, max=maximum) & "b"
+-                    for count in range(maximum + 2):
+-                        text = "a" * count + "b"
+-                        with self.subTest(
+-                            repeat=repeat, maximum=maximum, child=child, text=text
+-                        ):
+-                            if count <= maximum:
+-                                result = expr.parse_string(text, parse_all=True)
+-                                self.assertEqual(count, result.as_list().count("a"))
+-                                self.assertEqual(1, result.as_list().count("b"))
+-                            else:
+-                                with self.assertRaises(pp.ParseException):
+-                                    expr.parse_string(text, parse_all=True)
+-                    if maximum == 2:
+-                        with self.subTest(repeat=repeat, child=child, text="aba"):
+-                            result = expr.parse_string("aba", parse_all=True)
+-                            self.assertEqual(2, result.as_list().count("a"))
+-                            self.assertEqual(1, result.as_list().count("b"))
+-                empty = pp.Empty().set_parse_action(lambda: "empty")
+-                expr = repeat(empty, max=maximum) & "b"
+-                with self.subTest(repeat=repeat, maximum=maximum, child=empty):
+-                    result = expr.parse_string("b", parse_all=True)
+-                    self.assertEqual(maximum, result.as_list().count("empty"))
+-                    self.assertEqual(1, result.as_list().count("b"))
+-
+-    def testEachWithBoundedSlice(self):
+-        expr = pp.Literal("a")[..., 2] & "b"
+-        self.assertParseResultsEquals(
+-            expr.parse_string("aba", parse_all=True), ["a", "b", "a"]
+-        )
+-        with self.assertRaises(pp.ParseException):
+-            expr.parse_string("aaba", parse_all=True)
+-
+     def testSumParseResults(self):
+         samplestr1 = "garbage;DOB 10-10-2010;more garbage\nID PARI12345678;more garbage"
+         samplestr2 = "garbage;ID PARI12345678;more garbage\nDOB 10-10-2010;more garbage"
+@@ -7623,62 +7206,9 @@ class Test02_WithoutPackrat(ppt.TestParseResultsAsserts, TestCase):
+                 f"Did not successfully stop on ending expression {ender!r}",
+             )
+ 
+-    def testOneOrMoreMax(self):
+-        # Test OneOrMore with max
+-        expr = pp.OneOrMore(pp.Word(pp.nums), max=3)
+-
+-        # Should match 1, 2, or 3
+-        self.assertEqual(len(expr.parse_string("1")), 1)
+-        self.assertEqual(len(expr.parse_string("1 2")), 2)
+-        self.assertEqual(len(expr.parse_string("1 2 3")), 3)
+ 
+-        # Should match ONLY 3 and leave the rest
+-        res = expr.parse_string("1 2 3 4 5")
+-        self.assertEqual(len(res), 3)
+-        self.assertEqual(res.as_list(), ["1", "2", "3"])
+-
+-        # Test max=1
+-        expr = pp.OneOrMore(pp.Word(pp.nums), max=1)
+-        res = expr.parse_string("1 2 3")
+-        self.assertEqual(len(res), 1)
+-
+-        # Test max=0 (should raise ValueError)
+-        with self.assertRaises(ValueError):
+-            pp.OneOrMore(pp.Word(pp.nums), max=0)
+ 
+-    def testZeroOrMoreMax(self):
+-        # Test ZeroOrMore with max
+-        expr = pp.ZeroOrMore(pp.Word(pp.nums), max=3)
+ 
+-        # Should match 0, 1, 2, or 3
+-        self.assertEqual(len(expr.parse_string("")), 0)
+-        self.assertEqual(len(expr.parse_string("1")), 1)
+-        self.assertEqual(len(expr.parse_string("1 2")), 2)
+-        self.assertEqual(len(expr.parse_string("1 2 3")), 3)
+-
+-        # Should match ONLY 3 and leave the rest
+-        res = expr.parse_string("1 2 3 4 5")
+-        self.assertEqual(len(res), 3)
+-        self.assertEqual(res.as_list(), ["1", "2", "3"])
+-
+-        # Test max=1
+-        expr = pp.ZeroOrMore(pp.Word(pp.nums), max=1)
+-        res = expr.parse_string("1 2 3")
+-        self.assertEqual(len(res), 1)
+-
+-        # Test max=0 (should raise ValueError)
+-        with self.assertRaises(ValueError):
+-            pp.ZeroOrMore(pp.Word(pp.nums), max=0)
+-
+-    def testOneOrMoreMaxNegative(self):
+-        # If max is negative, OneOrMore should raise ValueError
+-        with self.assertRaises(ValueError):
+-            pp.OneOrMore(pp.Word(pp.nums), max=-1)
+-
+-    def testZeroOrMoreMaxNegative(self):
+-        # If max is negative, ZeroOrMore should raise ValueError
+-        with self.assertRaises(ValueError):
+-            pp.ZeroOrMore(pp.Word(pp.nums), max=-1)
+ 
+     def testNestedAsDict(self):
+         equals = pp.Literal("=").suppress()
+@@ -8057,65 +7587,6 @@ class Test02_WithoutPackrat(ppt.TestParseResultsAsserts, TestCase):
+                 "error in parsing valid iso8601_datetime - incorrect value",
+             )
+ 
+-        with self.subTest("ppc.as_datetime fractional seconds run_tests"):
+-            success, results = (
+-                ppc.iso8601_datetime()
+-                .add_parse_action(ppc.as_datetime)
+-                .run_tests(
+-                    """
+-                1997-07-16T19:20:30.45
+-                """
+-                )
+-            )
+-
+-            self.assertTrue(success, "error in parsing valid iso8601_datetime")
+-            # as_datetime must scale fractional seconds to microseconds, matching
+-            # convert_to_datetime above (0.45 s -> 450000 us, not 449 us).
+-            self.assertEqual(
+-                datetime.datetime(1997, 7, 16, 19, 20, 30, 450000),
+-                results[0][1][0],
+-                "error in as_datetime fractional seconds - incorrect microseconds",
+-            )
+-
+-        with self.subTest(
+-            "ppc.as_datetime fractional seconds rounding up carry into next second"
+-        ):
+-            # A fractional-seconds value that rounds up to a full second (e.g. the
+-            # trailing digits of a nanosecond-precision timestamp) must carry into
+-            # the next second, not overflow datetime's 0..999999 microsecond arg.
+-            parse_dt = ppc.iso8601_datetime().add_parse_action(ppc.as_datetime)
+-            self.assertEqual(
+-                datetime.datetime(2021, 1, 1, 0, 0, 1),
+-                parse_dt.parse_string("2021-01-01T00:00:00.999999999")[0],
+-                "as_datetime must carry a rounded-up fractional second, not raise",
+-            )
+-            self.assertEqual(
+-                datetime.datetime(2021, 6, 15, 12, 31, 0),
+-                parse_dt.parse_string("2021-06-15T12:30:59.9999995")[0],
+-                "as_datetime must carry a rounded-up fractional second across minutes",
+-            )
+-
+-        with self.subTest(
+-            "ppc.as_datetime ParseException receives input string, not tokens"
+-        ):
+-            # as_datetime should raise ParseException with the input string
+-            # as pstr, not the ParseResults tokens, so that the exception
+-            # message can be formatted without a secondary TypeError.
+-            result = ppc.iso8601_datetime.parse_string("1997-13-01T00:00:00")
+-            msg = ""
+-            try:
+-                ppc.as_datetime("", 0, result)
+-            except ParseException as pe:
+-                msg = str(pe)
+-            except Exception:
+-                pass
+-            self.assertNotIn(
+-                "TypeError",
+-                msg,
+-                "ParseException string must not contain TypeError "
+-                "(pstr should be the input string, not tokens).",
+-            )
+-
+         with self.subTest("ppc.uuid success run_tests"):
+             success, _ = ppc.uuid.run_tests(
+                 """
+@@ -10604,42 +10075,6 @@ class Test02_WithoutPackrat(ppt.TestParseResultsAsserts, TestCase):
+             "invalid debug output when using parse action",
+         )
+ 
+-    def testSetDebugWithControlCharInLine(self):
+-        # issue #496 - a '\r' embedded in the parsed line used to be printed
+-        # verbatim, sending the terminal cursor back to column 0 and corrupting
+-        # the debug output; control characters should be shown escaped instead
+-        with ppt.reset_pyparsing_context():
+-            test_stdout = StringIO()
+-
+-            with resetting(sys, "stdout", "stderr"):
+-                sys.stdout = test_stdout
+-                sys.stderr = test_stdout
+-
+-                word = pp.Word(pp.alphas).set_name("word").set_debug()
+-                word[...].parse_string("abc\rdef", parse_all=True)
+-
+-            expected_debug_output = dedent(
+-                """\
+-                Match word at loc 0(1,1)
+-                  abc\\rdef
+-                  ^
+-                Matched word -> ['abc']
+-                Match word at loc 4(1,5)
+-                  abc\\rdef
+-                       ^
+-                Matched word -> ['def']
+-                Match word at loc 7(1,8)
+-                  abc\\rdef
+-                          ^
+-                Match word failed, ParseException raised: Expected word, found end of text  (at char 7), (line:1, col:8)
+-                """
+-            )
+-            self.assertEqual(
+-                expected_debug_output,
+-                test_stdout.getvalue(),
+-                "control characters in debug output were not escaped",
+-            )
+-
+     def testEnableDebugWithCachedExpressionsMarkedWithAsterisk(self):
+         a = pp.Literal("a").set_name("A").set_debug()
+         b = pp.Literal("b").set_name("B").set_debug()
+diff --git a/tests/test_util.py b/tests/test_util.py
+index 3e3ddf5..b809d0f 100644
+--- a/tests/test_util.py
++++ b/tests/test_util.py
+@@ -196,30 +196,6 @@ def test_make_compressed_re() -> None:
+         regex = re.compile(make_compressed_re(words, max_level=i) + "$")
+         assert all(regex.match(wd) for wd in words)
+ 
+-
+-@pytest.mark.parametrize("max_level", [0, 1, 2, 4])
+-@pytest.mark.parametrize(
+-    "make_iterable", [iter, lambda words: (word for word in words)]
+-)
+-def test_make_compressed_re_iterables(max_level, make_iterable):
+-    import re
+-    from pyparsing.util import make_compressed_re
+-
+-    words = ["foo", "foobar", "a.b", "a+b", "foo"]
+-    pattern = make_compressed_re(make_iterable(words), max_level=max_level)
+-    assert pattern == make_compressed_re(words, max_level=max_level)
+-    regex = re.compile(pattern)
+-    assert all(regex.fullmatch(word) for word in words)
+-
+-
+-@pytest.mark.parametrize("words", [[], ["foo", "", "bar"]])
+-def test_make_compressed_re_invalid_iterables(words):
+-    from pyparsing.util import make_compressed_re
+-
+-    with pytest.raises(ValueError):
+-        make_compressed_re(iter(words))
+-
+-
+ def test_make_compressed_re_bad_input():
+     from pyparsing.util import make_compressed_re
+ 

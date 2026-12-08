@@ -1,0 +1,1083 @@
+diff --git a/CHANGES b/CHANGES
+index a94c5bb..3594b4a 100644
+--- a/CHANGES
++++ b/CHANGES
+@@ -29,6 +29,29 @@ Version 3.3.3 - in development
+ ------------------------------
+ - Added support for Python 3.15.
+ 
++- Fixed handling of unusual grammars and inputs:
++  - `QuotedString` now decodes octal, `\x`, `\u` and `\U` escapes (the regex
++    used to detect them was broken), keeps quote delimiters exactly as given
++    (including whitespace), and no longer backtracks exponentially on unclosed
++    quotes when the escape alternatives overlap.
++  - Bounded repetitions (`expr[m, n]`, `expr * (m, n)`) are now implemented as
++    counted `OneOrMore`/`ZeroOrMore` repetitions, so they work for any upper bound,
++    support `stop_on` in all forms, and name results like `OneOrMore`/`ZeroOrMore`.
++    Repetitions of expressions that match empty strings now always terminate.
++  - `Each` honors repetition bounds and `stop_on` of repeated members, preserves
++    their results names, and always terminates.
++  - `Word(..., max=n)` behaves the same regardless of the characters in its
++    character set.
++  - `ParseResults` stores parse action return values as returned (tuples,
++    dicts, generators, `ParseResults.List`), and follows Python's operator
++    protocol for `+` and `+=`.
++  - `match_previous_expr` works for expressions with parse actions, and for
++    repeated matches; `as_datetime` converts fractional seconds exactly and
++    raises a proper `ParseException` for invalid values;
++    `make_compressed_re` accepts any iterable.
++  - Debug output and railroad diagram HTML escape non-printable characters and
++    HTML markup in grammar names and input text.
++
+ 
+ - Fixed CI unit test jobs selecting a tox environment with no test commands.
+   The matrix and fallback now select `py-unit`, as diagnosed and proposed by
+diff --git a/pyparsing/common.py b/pyparsing/common.py
+index 56924bf..ddb3775 100644
+--- a/pyparsing/common.py
++++ b/pyparsing/common.py
+@@ -418,20 +418,25 @@ class pyparsing_common:
+         Invalid dates will raise a :class:`ParseException` with the
+         error message indicating the invalid date fields.
+         """
+-        year = int(t.year.lstrip("0") or 0)
+-        month = int(t.month or 1)
+-        day = int(t.day or 1)
+-        hour = int(t.hour or 0)
+-        minute = int(t.minute or 0)
+-        second = float(t.second or 0)
+         try:
+-            return datetime(
+-                year, month, day, hour, minute, int(second), int((second % 1) * 1000)
+-            )
+-        except ValueError as ve:
+-            raise ParseException(t, l, f"Invalid date/time: {ve}").with_traceback(
+-                ve.__traceback__
+-            ) from None
++            year = int(t.year or 0)
++            month = int(t.month or 1)
++            day = int(t.day or 1)
++            hour = int(t.hour or 0)
++            minute = int(t.minute or 0)
++            second_str = str(t.second or 0).strip()
++            whole_str, _, frac_str = second_str.partition(".")
++            if (whole_str and not whole_str.isdigit()) or (
++                frac_str and not frac_str.isdigit()
++            ):
++                raise ValueError(f"invalid seconds value {second_str!r}")
++            second = int(whole_str or 0)
++            # convert fractional seconds to microseconds exactly, without
++            # going through float
++            microsecond = int((frac_str + "000000")[:6])
++            return datetime(year, month, day, hour, minute, second, microsecond)
++        except (ValueError, TypeError, OverflowError) as ve:
++            raise ParseException(s, l, f"Invalid date/time: {ve}") from None
+ 
+     if PY_310_OR_LATER:
+         iso8601_date_validated = iso8601_date().add_parse_action(as_datetime)
+diff --git a/pyparsing/core.py b/pyparsing/core.py
+index af9b3ab..c10f263 100644
+--- a/pyparsing/core.py
++++ b/pyparsing/core.py
+@@ -40,6 +40,7 @@ from .util import (
+     _collapse_string_to_ranges,
+     _convert_escaped_numerics_to_char,
+     _escape_regex_range_chars,
++    _escape_nonprintable,
+     _flatten,
+     LRUMemo as _LRUMemo,
+     UnboundedMemo as _UnboundedMemo,
+@@ -358,11 +359,16 @@ def _default_start_debug_action(
+     instring: str, loc: int, expr: ParserElement, cache_hit: bool = False
+ ):
+     cache_hit_str = "*" if cache_hit else ""
++    # escape any non-printable characters in the displayed input line, and
++    # position the marker accordingly
++    line_str = line(loc, instring)
++    column = col(loc, instring)
++    marker_pos = len(_escape_nonprintable(line_str[: column - 1])) + 1
+     print(
+         (
+-            f"{cache_hit_str}Match {expr} at loc {loc}({lineno(loc, instring)},{col(loc, instring)})\n"
+-            f"  {line(loc, instring)}\n"
+-            f"  {'^':>{col(loc, instring)}}"
++            f"{cache_hit_str}Match {_escape_nonprintable(str(expr))} at loc {loc}({lineno(loc, instring)},{column})\n"
++            f"  {_escape_nonprintable(line_str)}\n"
++            f"  {'^':>{marker_pos}}"
+         )
+     )
+ 
+@@ -376,7 +382,9 @@ def _default_success_debug_action(
+     cache_hit: bool = False,
+ ):
+     cache_hit_str = "*" if cache_hit else ""
+-    print(f"{cache_hit_str}Matched {expr} -> {toks.as_list()}")
++    print(
++        f"{cache_hit_str}Matched {_escape_nonprintable(str(expr))} -> {toks.as_list()}"
++    )
+ 
+ 
+ def _default_exception_debug_action(
+@@ -387,7 +395,10 @@ def _default_exception_debug_action(
+     cache_hit: bool = False,
+ ):
+     cache_hit_str = "*" if cache_hit else ""
+-    print(f"{cache_hit_str}Match {expr} failed, {type(exc).__name__} raised: {exc}")
++    print(
++        f"{cache_hit_str}Match {_escape_nonprintable(str(expr))} failed,"
++        f" {type(exc).__name__} raised: {_escape_nonprintable(str(exc))}"
++    )
+ 
+ 
+ def null_debug_action(*args):
+@@ -979,7 +990,7 @@ class ParserElement(ABC):
+                                 tokens,
+                                 self.resultsName,
+                                 aslist=self.saveAsList
+-                                and isinstance(tokens, (ParseResults, list)),
++                                and isinstance(tokens, (ParseResults, list, types.GeneratorType)),
+                                 modal=self.modalResults,
+                             )
+                 except Exception as err:
+@@ -1002,7 +1013,7 @@ class ParserElement(ABC):
+                             tokens,
+                             self.resultsName,
+                             aslist=self.saveAsList
+-                            and isinstance(tokens, (ParseResults, list)),
++                            and isinstance(tokens, (ParseResults, list, types.GeneratorType)),
+                             modal=self.modalResults,
+                         )
+         if debugging:
+@@ -1725,8 +1736,9 @@ class ParserElement(ABC):
+                     return ZeroOrMore(self)
+                 if other[0] == 1:
+                     return OneOrMore(self)
+-                else:
+-                    return self * other[0] + ZeroOrMore(self)
++                if other[0] < 0:
++                    raise ValueError("cannot multiply ParserElement by negative value")
++                return self._make_repetition(other[0], None)
+             elif isinstance(other[0], int) and isinstance(other[1], int):
+                 minElements, optElements = other
+                 optElements -= minElements
+@@ -1743,20 +1755,10 @@ class ParserElement(ABC):
+             return And([])
+ 
+         if optElements:
+-
+-            def makeOptionalList(n):
+-                if n > 1:
+-                    return Opt(self + makeOptionalList(n - 1))
+-                else:
+-                    return Opt(self)
+-
+-            if minElements:
+-                if minElements == 1:
+-                    ret = self + makeOptionalList(optElements)
+-                else:
+-                    ret = And([self] * minElements) + makeOptionalList(optElements)
++            if minElements == 0 and optElements == 1:
++                ret = Opt(self)
+             else:
+-                ret = makeOptionalList(optElements)
++                ret = self._make_repetition(minElements, minElements + optElements)
+         else:
+             if minElements == 1:
+                 ret = self
+@@ -1767,6 +1769,22 @@ class ParserElement(ABC):
+     def __rmul__(self, other) -> ParserElement:
+         return self.__mul__(other)
+ 
++    def _make_repetition(
++        self, min_count: int, max_count: typing.Optional[int]
++    ) -> _MultipleMatch:
++        """
++        Create a repetition of this expression, matching at least ``min_count``
++        and at most ``max_count`` (``None`` = no limit) occurrences.
++        """
++        ret: _MultipleMatch
++        if min_count <= 0:
++            ret = ZeroOrMore(self)
++        else:
++            ret = OneOrMore(self)
++            ret.min_count = min_count
++        ret.max_count = max_count
++        return ret
++
+     def __or__(self, other) -> ParserElement:
+         """
+         Implementation of ``|`` operator - returns :class:`MatchFirst`
+@@ -1901,13 +1919,25 @@ class ParserElement(ABC):
+ 
+         # clip to 2 elements
+         ret = self * tuple(key[:2])
+-        ret = typing.cast(_MultipleMatch, ret)
+ 
+         if stop_on_defined:
++            if not isinstance(ret, _MultipleMatch):
++                # convert to an explicit repetition, so that the stop_on
++                # expression can be applied to every repetition
++                ret = self._make_repetition(*self._repetition_bounds(tuple(key[:2])))
+             ret.stopOn(stop_on)
+ 
+         return ret
+ 
++    @staticmethod
++    def _repetition_bounds(key: tuple) -> tuple[int, typing.Optional[int]]:
++        key = tuple(None if k is Ellipsis else k for k in key)
++        key = (*key, None, None)[:2] if len(key) > 1 else (key[0], key[0])
++        min_count, max_count = key
++        if min_count is None:
++            min_count = 0
++        return min_count, max_count
++
+     def __call__(self, name: typing.Optional[str] = None) -> ParserElement:
+         """
+         Shortcut for :class:`set_results_name`, with ``list_all_matches=False``.
+@@ -3312,7 +3342,7 @@ class Word(Token):
+     def _generateDefaultName(self) -> str:
+         def charsAsStr(s):
+             max_repr_len = 16
+-            s = _collapse_string_to_ranges(s, re_escape=False)
++            s = _escape_nonprintable(_collapse_string_to_ranges(s, re_escape=False))
+ 
+             if len(s) > max_repr_len:
+                 return f"{s[:max_repr_len - 3]}..."
+@@ -3353,8 +3383,6 @@ class Word(Token):
+         throw_exception = False
+         if loc - start < self.minLen:
+             throw_exception = True
+-        elif self.maxSpecified and loc < instrlen and instring[loc] in body_chars:
+-            throw_exception = True
+         elif self.asKeyword and (
+             (start > 0 and instring[start - 1] in body_chars)
+             or (loc < instrlen and instring[loc] in body_chars)
+@@ -3669,7 +3697,9 @@ class QuotedString(Token):
+         [['This is the quote with "embedded" quotes']]
+     """
+ 
+-    ws_map = dict(((r"\t", "\t"), (r"\n", "\n"), (r"\f", "\f"), (r"\r", "\r")))
++    ws_map = dict(
++        ((r"\t", "\t"), (r"\n", "\n"), (r"\f", "\f"), (r"\r", "\r"), (r"\v", "\v"))
++    )
+ 
+     def __init__(
+         self,
+@@ -3703,16 +3733,15 @@ class QuotedString(Token):
+         )
+         quote_char = quoteChar or quote_char
+ 
+-        # remove white space from quote chars
+-        quote_char = quote_char.strip()
+-        if not quote_char:
++        # quote chars are kept exactly as given, but cannot be empty or all
++        # whitespace
++        if not quote_char or not quote_char.strip():
+             raise ValueError("quote_char cannot be the empty string")
+ 
+         if end_quote_char is None:
+             end_quote_char = quote_char
+         else:
+-            end_quote_char = end_quote_char.strip()
+-            if not end_quote_char:
++            if not end_quote_char or not end_quote_char.strip():
+                 raise ValueError("end_quote_char cannot be the empty string")
+ 
+         self.quote_char: str = quote_char
+@@ -3770,11 +3799,27 @@ class QuotedString(Token):
+             ]
+         )
+ 
++        # The alternatives for the quoted content can overlap (for instance an
++        # escaped quote that starts with the escape character, or the partial
++        # end quote alternatives of a long end quote), which can make the regex
++        # engine backtrack exponentially when the closing quote is missing.
++        # In those cases, match with a memoizing scanner that follows the same
++        # search order as the regex, but visits each position only once.
++        self._inner_res = [re.compile(p, self.re_flags) for p in inner_pattern]
++        self._use_scanner = bool(esc_quote) or not (
++            self.end_quote_char_len == 1
++            or (
++                self.end_quote_char_len == 2
++                and self.esc_char != self.end_quote_char[0]
++            )
++        )
++
+         if self.unquote_results:
+             if self.convert_whitespace_escapes:
+                 self.unquote_scan_re = re.compile(
+                     rf"({'|'.join(re.escape(k) for k in self.ws_map)})"
+-                    rf"|(\\[0-7]{3}|\\0|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4})"
++                    r"|(\\[0-7]{1,3}|\\x[0-9a-fA-F]{2}|\\u[0-9a-fA-F]{4}"
++                    r"|\\U[0-9a-fA-F]{8})"
+                     rf"|({re.escape(self.esc_char)}.)"
+                     rf"|(\n|.)",
+                     flags=self.re_flags,
+@@ -3806,20 +3851,63 @@ class QuotedString(Token):
+ 
+         return f"quoted string, starting with {self.quote_char} ending with {self.end_quote_char}"
+ 
++    def _scan(self, instring: str, loc: int) -> typing.Optional[int]:
++        """
++        Equivalent to ``self.re.match(instring, loc)``, returning the end
++        of the match or None, but in time proportional to the input length.
++        Positions from which no match is possible are remembered, so that
++        each position is explored at most once.
++        """
++        if not instring.startswith(self.quote_char, loc):
++            return None
++        inner_res = self._inner_res
++        n_alts = len(inner_res)
++        end_quote = self.end_quote_char
++        failed: set[int] = set()
++        # stack of [position, index of next alternative to try]
++        stack = [[loc + self.quote_char_len, 0]]
++        while stack:
++            top = stack[-1]
++            pos, alt_idx = top
++            if alt_idx < n_alts:
++                top[1] = alt_idx + 1
++                m = inner_res[alt_idx].match(instring, pos)
++                if m is not None:
++                    next_pos = m.end()
++                    if next_pos != pos and next_pos not in failed:
++                        stack.append([next_pos, 0])
++                continue
++            if instring.startswith(end_quote, pos):
++                return pos + self.end_quote_char_len
++            failed.add(pos)
++            stack.pop()
++        return None
++
+     def parseImpl(self, instring, loc, do_actions=True) -> ParseImplReturnType:
+         # check first character of opening quote to see if that is a match
+         # before doing the more complicated regex match
+-        result = (
+-            instring[loc] == self.first_quote_char
+-            and self.re_match(instring, loc)
+-            or None
+-        )
+-        if not result:
+-            raise ParseException(instring, loc, self.errmsg, self)
++        if self._use_scanner:
++            end = (
++                self._scan(instring, loc)
++                if loc < len(instring) and instring[loc] == self.first_quote_char
++                else None
++            )
++            if end is None:
++                raise ParseException(instring, loc, self.errmsg, self)
++            ret = instring[loc:end]
++            loc = end
++        else:
++            result = (
++                instring[loc] == self.first_quote_char
++                and self.re_match(instring, loc)
++                or None
++            )
++            if not result:
++                raise ParseException(instring, loc, self.errmsg, self)
+ 
+-        # get ending loc and matched string from regex matching result
+-        loc = result.end()
+-        ret = result[0]
++            # get ending loc and matched string from regex matching result
++            loc = result.end()
++            ret = result[0]
+ 
+         if self.unquote_results:
+             # strip off quotes
+@@ -3922,10 +4010,11 @@ class CharsNotIn(Token):
+ 
+     def _generateDefaultName(self) -> str:
+         not_chars_str = _collapse_string_to_ranges(self.notChars)
++        not_chars = _escape_nonprintable(self.notChars)
+         if len(not_chars_str) > 16:
+-            return f"!W:({self.notChars[: 16 - 3]}...)"
++            return f"!W:({not_chars[: 16 - 3]}...)"
+         else:
+-            return f"!W:({self.notChars})"
++            return f"!W:({not_chars})"
+ 
+     def parseImpl(self, instring, loc, do_actions=True) -> ParseImplReturnType:
+         notchars = self.notCharsSet
+@@ -5038,56 +5127,96 @@ class Each(ParseExpression):
+             opt2 = [
+                 e
+                 for e in self.exprs
+-                if e.mayReturnEmpty and not isinstance(e, (Opt, Regex, ZeroOrMore))
++                if e.mayReturnEmpty
++                and not isinstance(e, (Opt, Regex, _MultipleMatch))
+             ]
+             self.optionals = opt1 + opt2
+-            self.multioptionals = [
+-                e.expr.set_results_name(e.resultsName, list_all_matches=True)
+-                for e in self.exprs
+-                if isinstance(e, _MultipleMatch)
+-            ]
+-            self.multirequired = [
+-                e.expr.set_results_name(e.resultsName, list_all_matches=True)
+-                for e in self.exprs
+-                if isinstance(e, OneOrMore)
+-            ]
++            # repeated members (OneOrMore, ZeroOrMore, and bounded repetitions)
++            self.multis = [e for e in self.exprs if isinstance(e, _MultipleMatch)]
+             self.required = [
+-                e for e in self.exprs if not isinstance(e, (Opt, ZeroOrMore, OneOrMore))
++                e for e in self.exprs if not isinstance(e, (Opt, _MultipleMatch))
+             ]
+-            self.required += self.multirequired
+             self.initExprGroups = False
+ 
+         tmpLoc = loc
+         tmpReqd = self.required[:]
+         tmpOpt = self.optionals[:]
+-        multis = self.multioptionals[:]
+-        matchOrder: list[ParserElement] = []
++        multis: list[_MultipleMatch] = self.multis
++        multi_counts = [0] * len(multis)
++        # each entry is either a ParserElement, or the index of a repeated member
++        matchOrder: list[Union[ParserElement, int]] = []
++        # optional elements that have matched, but only an empty string
++        empty_matches: list[ParserElement] = []
+ 
+         keepMatching = True
+-        failed: list[ParserElement] = []
+         fatals: list[ParseFatalException] = []
+         while keepMatching:
+-            tmpExprs = tmpReqd + tmpOpt + multis
+-            failed.clear()
++            keepMatching = False
+             fatals.clear()
+-            for e in tmpExprs:
++            for e in tmpReqd + [e for e in tmpOpt if e not in tmpReqd]:
++                if e not in tmpReqd and e not in tmpOpt:
++                    # already matched in this pass
++                    continue
+                 try:
+-                    tmpLoc = e.try_parse(instring, tmpLoc, raise_fatal=True)
++                    newLoc = e.try_parse(instring, tmpLoc, raise_fatal=True)
+                 except ParseFatalException as pfe:
+                     pfe.__traceback__ = None
+                     pfe.parser_element = e
+                     fatals.append(pfe)
+-                    failed.append(e)
+                 except ParseException:
+-                    failed.append(e)
++                    pass
++                else:
++                    matched_empty_before = any(x is e for x in empty_matches)
++                    if newLoc <= tmpLoc and matched_empty_before:
++                        # nothing new matched
++                        continue
++                    entry = self.opt1map.get(id(e), e)
++                    if newLoc > tmpLoc:
++                        if matched_empty_before:
++                            # replace the earlier empty match by this one
++                            empty_matches[:] = [x for x in empty_matches if x is not e]
++                            for k, x in enumerate(matchOrder):
++                                if x is entry:
++                                    del matchOrder[k]
++                                    break
++                        if e in tmpReqd:
++                            tmpReqd.remove(e)
++                        if e in tmpOpt:
++                            tmpOpt.remove(e)
++                    else:
++                        # matched empty - this satisfies a required element,
++                        # but an optional element may still match some
++                        # non-empty input later
++                        if e in tmpReqd:
++                            tmpReqd.remove(e)
++                        if e in tmpOpt:
++                            empty_matches.append(e)
++                    tmpLoc = newLoc
++                    keepMatching = True
++                    matchOrder.append(entry)
++
++            for i, m in enumerate(multis):
++                count = multi_counts[i]
++                if m.max_count is not None and count >= m.max_count:
++                    continue
++                try:
++                    if m.not_ender is not None:
++                        m.not_ender.try_parse(instring, tmpLoc)
++                    newLoc = m.expr.try_parse(instring, tmpLoc, raise_fatal=True)
++                except ParseFatalException as pfe:
++                    pfe.__traceback__ = None
++                    pfe.parser_element = m
++                    fatals.append(pfe)
++                except ParseException:
++                    pass
+                 else:
+-                    matchOrder.append(self.opt1map.get(id(e), e))
+-                    if e in tmpReqd:
+-                        tmpReqd.remove(e)
+-                    elif e in tmpOpt:
+-                        tmpOpt.remove(e)
+-            if len(failed) == len(tmpExprs):
+-                keepMatching = False
++                    if newLoc <= tmpLoc and count >= m.min_count:
++                        # no progress, do not keep matching this member
++                        continue
++                    tmpLoc = newLoc
++                    keepMatching = True
++                    multi_counts[i] = count + 1
++                    matchOrder.append(i)
+ 
+         # look for any ParseFatalExceptions
+         if fatals:
+@@ -5098,8 +5227,11 @@ class Each(ParseExpression):
+             max_fatal = fatals[0]
+             raise max_fatal
+ 
+-        if tmpReqd:
+-            missing = ", ".join([str(e) for e in tmpReqd])
++        missing_multis = [
++            m for m, count in zip(multis, multi_counts) if count < m.min_count
++        ]
++        if tmpReqd or missing_multis:
++            missing = ", ".join([str(e) for e in tmpReqd + missing_multis])
+             raise ParseException(
+                 instring,
+                 loc,
+@@ -5107,13 +5239,43 @@ class Each(ParseExpression):
+             )
+ 
+         # add any unmatched Opts, in case they have default values defined
+-        matchOrder += [e for e in self.exprs if isinstance(e, Opt) and e.expr in tmpOpt]
++        matchOrder += [
++            e
++            for e in self.exprs
++            if isinstance(e, Opt)
++            and e.expr in tmpOpt
++            and not any(x is e.expr for x in empty_matches)
++        ]
+ 
+         total_results = ParseResults([])
++        multi_tokens: list[list] = [[] for _ in multis]
++        multi_offsets: list[typing.Optional[int]] = [None] * len(multis)
+         for e in matchOrder:
+-            loc, results = e._parse(instring, loc, do_actions)
++            if isinstance(e, int):
++                m = multis[e]
++                if multi_offsets[e] is None:
++                    multi_offsets[e] = len(total_results)
++                loc, results = m.expr._parse(instring, loc, do_actions)
++                multi_tokens[e].extend(results._toklist)
++            else:
++                loc, results = e._parse(instring, loc, do_actions)
+             total_results += results
+ 
++        # define results names of repeated members, the same as they would be
++        # defined when the repeated member is parsed on its own
++        for i, m in enumerate(multis):
++            name = m.resultsName
++            if not name:
++                continue
++            offset = multi_offsets[i]
++            if offset is None:
++                offset = len(total_results)
++            value = ParseResults(multi_tokens[i])
++            value._name = name
++            total_results[name] = _ParseResultsWithOffset(value, offset)
++            if not m.modalResults:
++                total_results._all_names.add(name)
++
+         return loc, total_results
+ 
+     def _generateDefaultName(self) -> str:
+@@ -5659,6 +5821,9 @@ class _MultipleMatch(ParseElementEnhance):
+         super().__init__(expr)
+         stopOn = stopOn or stop_on
+         self.saveAsList = True
++        # bounds on the number of repetitions (max_count of None = no limit)
++        self.min_count: int = 1
++        self.max_count: typing.Optional[int] = None
+         ender = stopOn
+         if isinstance(ender, str_type):
+             ender = self._literalStringClass(ender)
+@@ -5680,27 +5845,43 @@ class _MultipleMatch(ParseElementEnhance):
+             try_not_ender = self.not_ender.try_parse
+             check_ender = True
+ 
++        min_count = self.min_count
++        max_count = self.max_count
++        if max_count is not None and max_count <= 0:
++            return loc, ParseResults([])
++
+         # must be at least one (but first see if we are the stopOn sentinel;
+         # if so, fail)
+         if check_ender:
+             try_not_ender(instring, loc)
+         loc, tokens = self_expr_parse(instring, loc, do_actions)
++        count = 1
+         try:
+             hasIgnoreExprs = not not self.ignoreExprs
+-            while 1:
++            while max_count is None or count < max_count:
+                 if check_ender:
+                     try_not_ender(instring, loc)
+                 if hasIgnoreExprs:
+                     preloc = self_skip_ignorables(instring, loc)
+                 else:
+                     preloc = loc
+-                loc, tmptokens = self_expr_parse(instring, preloc, do_actions)
++                new_loc, tmptokens = self_expr_parse(instring, preloc, do_actions)
++                if new_loc <= loc and count >= min_count:
++                    # no progress - stop here, rather than loop forever
++                    break
++                loc = new_loc
+                 tokens += tmptokens
++                count += 1
+         except (ParseException, IndexError):
+-            pass
++            if count < min_count:
++                raise
+ 
+         return loc, tokens
+ 
++    def _bounds_str(self) -> str:
++        max_str = "..." if self.max_count is None else str(self.max_count)
++        return f"[{self.min_count}, {max_str}]"
++
+     def _setResultsName(self, name, list_all_matches=False) -> ParserElement:
+         if (
+             __diag__.warn_ungrouped_named_tokens_in_collection
+@@ -5769,6 +5950,8 @@ class OneOrMore(_MultipleMatch):
+     """
+ 
+     def _generateDefaultName(self) -> str:
++        if self.min_count != 1 or self.max_count is not None:
++            return f"{{{self.expr}}}{self._bounds_str()}"
+         return f"{{{self.expr}}}..."
+ 
+ 
+@@ -5796,6 +5979,7 @@ class ZeroOrMore(_MultipleMatch):
+ 
+         super().__init__(expr, stop_on=stopOn or stop_on)
+         self._may_return_empty = True
++        self.min_count = 0
+ 
+     def parseImpl(self, instring, loc, do_actions=True) -> ParseImplReturnType:
+         try:
+@@ -5804,6 +5988,8 @@ class ZeroOrMore(_MultipleMatch):
+             return loc, ParseResults([], name=self.resultsName)
+ 
+     def _generateDefaultName(self) -> str:
++        if self.max_count is not None:
++            return f"[{self.expr}]{self._bounds_str()}"
+         return f"[{self.expr}]..."
+ 
+ 
+diff --git a/pyparsing/diagram/__init__.py b/pyparsing/diagram/__init__.py
+index b8baa47..cd5346d 100644
+--- a/pyparsing/diagram/__init__.py
++++ b/pyparsing/diagram/__init__.py
+@@ -13,6 +13,7 @@ from typing import (
+     Iterable,
+ )
+ from jinja2 import Template
++from pyparsing.util import _escape_nonprintable
+ from io import StringIO
+ import inspect
+ import re
+@@ -41,8 +42,8 @@ jinja2_template_source = """\
+ {{ body | safe }}
+ {% for diagram in diagrams %}
+     <div class="railroad-group">
+-        <h1 class="railroad-heading" id="{{ diagram.bookmark }}">{{ diagram.title }}</h1>
+-        <div class="railroad-description">{{ diagram.text }}</div>
++        <h1 class="railroad-heading" id="{{ diagram.bookmark | e }}">{{ diagram.title | e }}</h1>
++        <div class="railroad-description">{{ diagram.text | e }}</div>
+         <div class="railroad-svg">
+             {{ diagram.svg }}
+         </div>
+@@ -82,12 +83,60 @@ def _make_bookmark(s: str) -> str:
+     return bookmark
+ 
+ 
+-def _collapse_verbose_regex(regex_str: str) -> str:
+-    if "\n" not in regex_str:
+-        return regex_str
+-    collapsed = pyparsing.Regex(r"#.*$").suppress().transform_string(regex_str)
+-    collapsed = re.sub(r"\s*\n\s*", "", collapsed)
+-    return collapsed
++def _collapse_verbose_regex(regex_str: str, verbose: typing.Optional[bool] = None) -> str:
++    """
++    Remove the whitespace and comments of a verbose regular expression, so that
++    it can be displayed on a single line. Only patterns compiled with the
++    ``re.VERBOSE`` flag are collapsed (other patterns are shown as given). Any
++    remaining non-printable characters are escaped.
++    """
++    if verbose is None:
++        verbose = "\n" in regex_str
++    if not verbose:
++        return _escape_nonprintable(regex_str)
++
++    out = []
++    in_class = False
++    i = 0
++    n = len(regex_str)
++    while i < n:
++        c = regex_str[i]
++        if c == "\\":
++            out.append(regex_str[i : i + 2])
++            i += 2
++            continue
++        if in_class:
++            if c == "]":
++                in_class = False
++            out.append(c)
++        elif c == "[":
++            in_class = True
++            out.append(c)
++            # a leading "]" (or "^]") is a literal character in the class
++            if regex_str[i + 1 : i + 2] == "^":
++                out.append("^")
++                i += 1
++            if regex_str[i + 1 : i + 2] == "]":
++                out.append("]")
++                i += 1
++        elif c == "#":
++            # skip comment to end of line
++            nl = regex_str.find("\n", i)
++            i = n if nl == -1 else nl
++            continue
++        elif c.isspace():
++            pass
++        else:
++            out.append(c)
++        i += 1
++    return _escape_nonprintable("".join(out))
++
++
++def _regex_is_verbose(element: pyparsing.Regex) -> bool:
++    try:
++        return bool(element.re.flags & re.VERBOSE)
++    except Exception:
++        return bool(element.flags & re.VERBOSE)
+ 
+ 
+ @dataclasses.dataclass
+@@ -180,6 +229,16 @@ class EditablePartial(Generic[T]):
+         if arg_spec.varargs in self.kwargs:
+             args += kwargs.pop(arg_spec.varargs)
+ 
++        # make sure that any text displayed in the diagram does not contain
++        # raw non-printable characters
++        if self.func in (railroad.Terminal, railroad.NonTerminal, railroad.Comment):
++            if args and isinstance(args[0], str):
++                args[0] = _escape_nonprintable(args[0])
++            if isinstance(kwargs.get("text"), str):
++                kwargs["text"] = _escape_nonprintable(kwargs["text"])
++        if isinstance(kwargs.get("label"), str):
++            kwargs["label"] = _escape_nonprintable(kwargs["label"])
++
+         return self.func(*args, **kwargs)
+ 
+ 
+@@ -200,7 +259,7 @@ def railroad_to_html(diagrams: list[NamedDiagram], embed=False, **kwargs) -> str
+             diagram.diagram.writeStandalone(io.write, css=css)
+         except AttributeError:
+             diagram.diagram.writeSvg(io.write)
+-        title = diagram.name
++        title = _escape_nonprintable(diagram.name or "")
+         if diagram.index == 0:
+             title += " (root)"
+         data.append(
+@@ -506,6 +565,18 @@ def _visible_exprs(exprs: Iterable[pyparsing.ParserElement]):
+     ]
+ 
+ 
++def _repeat_label(element) -> str:
++    """
++    Label describing the number of repetitions of a bounded repetition
++    """
++    max_count = element.max_count
++    if max_count is None:
++        return f"at least {element.min_count}"
++    if element.min_count == max_count:
++        return str(max_count)
++    return f"{element.min_count}..{max_count}"
++
++
+ @_apply_diagram_item_enhancements
+ def _to_diagram_element(
+     element: pyparsing.ParserElement,
+@@ -658,10 +729,17 @@ def _to_diagram_element(
+                 show_hidden,
+             ]
+             return _to_diagram_element(
+-                (~element.not_ender.expr + element.expr)[1, ...].set_name(element.name),
++                (~element.not_ender.expr + element.expr)
++                ._make_repetition(element.min_count, element.max_count)
++                .set_name(element.name),
+                 *args,
+             )
+-        ret = EditablePartial.from_call(railroad.OneOrMore, item=None)
++        if element.min_count != 1 or element.max_count is not None:
++            ret = EditablePartial.from_call(
++                railroad.OneOrMore, item=None, repeat=_repeat_label(element)
++            )
++        else:
++            ret = EditablePartial.from_call(railroad.OneOrMore, item=None)
+     elif isinstance(element, pyparsing.ZeroOrMore):
+         if element.not_ender is not None:
+             args = [
+@@ -675,10 +753,17 @@ def _to_diagram_element(
+                 show_hidden,
+             ]
+             return _to_diagram_element(
+-                (~element.not_ender.expr + element.expr)[...].set_name(element.name),
++                (~element.not_ender.expr + element.expr)
++                ._make_repetition(element.min_count, element.max_count)
++                .set_name(element.name),
+                 *args,
+             )
+-        ret = EditablePartial.from_call(railroad.ZeroOrMore, item="")
++        if element.max_count is not None:
++            ret = EditablePartial.from_call(
++                railroad.ZeroOrMore, item="", repeat=_repeat_label(element)
++            )
++        else:
++            ret = EditablePartial.from_call(railroad.ZeroOrMore, item="")
+     elif isinstance(element, pyparsing.Empty) and not element.customName:
+         # Skip unnamed "Empty" elements
+         ret = None
+@@ -687,7 +772,9 @@ def _to_diagram_element(
+     elif len(exprs) > 0 and not element_results_name:
+         ret = EditablePartial.from_call(railroad.Group, item="", label=name)
+     elif isinstance(element, pyparsing.Regex):
+-        collapsed_patt = _collapse_verbose_regex(element.pattern)
++        collapsed_patt = _collapse_verbose_regex(
++            str(element.pattern), _regex_is_verbose(element)
++        )
+         ret = EditablePartial.from_call(railroad.Terminal, collapsed_patt)
+     elif len(exprs) > 0:
+         ret = EditablePartial.from_call(railroad.Sequence, items=[])
+diff --git a/pyparsing/helpers.py b/pyparsing/helpers.py
+index c88e543..1a6373e 100644
+--- a/pyparsing/helpers.py
++++ b/pyparsing/helpers.py
+@@ -122,13 +122,13 @@ def match_previous_literal(expr: ParserElement) -> ParserElement:
+             rep << Empty()
+             return
+ 
+-        if len(t) == 1:
+-            rep << t[0]
+-            return
+-
+         # flatten t tokens
+         tflat = _flatten(t.as_list())
+-        rep << And(Literal(tt) for tt in tflat)
++        if len(tflat) == 1:
++            rep << Literal(str(tflat[0]))
++            return
++
++        rep << And(Literal(str(tt)) for tt in tflat)
+ 
+     expr.add_parse_action(copy_token_to_repeater, call_during_try=True)
+     rep.set_name(f"(prev) {expr}")
+@@ -156,19 +156,30 @@ def match_previous_expr(expr: ParserElement) -> ParserElement:
+     e2 = expr.copy()
+     rep <<= e2
+ 
+-    def copy_token_to_repeater(s, l, t):
+-        match_tokens = _flatten(t.as_list())
++    # most recent matches of expr, as (input string, start location, tokens);
++    # (if e2 itself invokes expr - for instance, if expr is a Forward - then
++    # matching e2 also records a match of expr, at the same location as e2,
++    # which must not be used for the comparison)
++    previous_matches: list[tuple[str, int, list]] = []
+ 
+-        def must_match_these_tokens(s, l, t):
+-            these_tokens = _flatten(t.as_list())
+-            if these_tokens != match_tokens:
+-                raise ParseException(
+-                    s, l, f"Expected {match_tokens}, found{these_tokens}"
+-                )
++    def copy_token_to_repeater(s, l, t):
++        previous_matches.append((s, l, _flatten(t.as_list())))
++        del previous_matches[:-8]
+ 
+-        e2.add_parse_action(must_match_these_tokens, call_during_try=True)
++    def must_match_these_tokens(s, l, t):
++        these_tokens = _flatten(t.as_list())
++        for prev_s, prev_l, match_tokens in reversed(previous_matches):
++            if (prev_s is s or prev_s == s) and prev_l < l:
++                break
++        else:
++            raise ParseException(s, l, "no previous match to repeat")
++        if these_tokens != match_tokens:
++            raise ParseException(
++                s, l, f"Expected {match_tokens}, found {these_tokens}"
++            )
+ 
+     expr.add_parse_action(copy_token_to_repeater, call_during_try=True)
++    e2.add_parse_action(must_match_these_tokens, call_during_try=True)
+     rep.set_name(f"(prev) {expr}")
+     return rep
+ 
+diff --git a/pyparsing/results.py b/pyparsing/results.py
+index 5517346..fc21c02 100644
+--- a/pyparsing/results.py
++++ b/pyparsing/results.py
+@@ -216,30 +216,56 @@ class ParseResults:
+ 
+         self._name = name
+ 
+-        if toklist in self._null_values:
++        # (avoid comparing toklist using ==, since parse actions may return
++        # objects with unusual equality semantics)
++        if toklist is None or (isinstance(toklist, tuple) and len(toklist) == 0):
+             return
+ 
+-        if isinstance(toklist, (str_type, type)):
+-            toklist = [toklist]
++        if isinstance(toklist, ParseResults.List):
++            # a ParseResults.List is stored as a single list token
++            self[name] = self._toklist[0]
++            return
+ 
+-        if asList:
+-            if isinstance(toklist, ParseResults):
+-                self[name] = _ParseResultsWithOffset(ParseResults(toklist._toklist), 0)
++        if isinstance(toklist, (list, _generator_type)) and not isinstance(
++            toklist, ParseResults
++        ):
++            # a list (or generator) of tokens - the tokens have been collected
++            # into self._toklist by __new__
++            tokens = self._toklist
++            if not tokens:
++                return
++            if asList:
++                if len(tokens) == 1:
++                    value = ParseResults(tokens[0])
++                else:
++                    value = ParseResults(tokens)
++                self[name] = _ParseResultsWithOffset(value, 0)
++                value._name = name
+             else:
+-                self[name] = _ParseResultsWithOffset(ParseResults(toklist[0]), 0)
+-            self[name]._name = name
++                self[name] = tokens[0]
+             return
+ 
+-        try:
+-            self[name] = toklist[0]
+-        except (KeyError, TypeError, IndexError):
+-            if toklist is not self:
++        if isinstance(toklist, ParseResults):
++            if asList:
++                self[name] = _ParseResultsWithOffset(ParseResults(toklist._toklist), 0)
++                self[name]._name = name
++            elif toklist._toklist:
++                self[name] = toklist._toklist[0]
++            elif toklist is not self:
+                 self[name] = toklist
+             else:
+                 self._name = name
++            return
++
++        # any other object is a single token, stored as-is
++        self[name] = toklist
+ 
+     def __eq__(self, other):
+-        return (self is other) or (
++        if self is other:
++            return True
++        if not isinstance(other, ParseResults):
++            return NotImplemented
++        return (
+             isinstance(other, type(self))
+             and self._name == other._name
+             and self.as_list() == other.as_list()
+@@ -539,14 +565,14 @@ class ParseResults:
+     def __add__(self, other: ParseResults) -> ParseResults:
+         if not isinstance(other, ParseResults):
+             return NotImplemented
+-        if not other:
+-            return self
+ 
+         ret = self.copy()
+         ret += other
+         return ret
+ 
+     def __iadd__(self, other: ParseResults) -> ParseResults:
++        if not isinstance(other, ParseResults):
++            return NotImplemented
+         if not other:
+             return self
+ 
+@@ -706,6 +732,7 @@ class ParseResults:
+         ret._parent = self._parent
+         ret._all_names = {*self._all_names}
+         ret._name = self._name
++        ret._is_dict_context = self._is_dict_context
+         return ret
+ 
+     def deepcopy(self) -> ParseResults:
+diff --git a/pyparsing/util.py b/pyparsing/util.py
+index 880d7bf..51fe93b 100644
+--- a/pyparsing/util.py
++++ b/pyparsing/util.py
+@@ -235,6 +235,17 @@ def _is_iterable(obj, _str_type=(str, bytes), _iter_exception=Exception):
+         return True
+ 
+ 
++def _escape_nonprintable(s: str) -> str:
++    """
++    Return the given string with any non-printable characters (control
++    characters, line breaks, etc.) replaced by their Python escape sequences,
++    so that the string can be safely displayed.
++    """
++    if s.isprintable():
++        return s
++    return "".join(c if c.isprintable() else repr(c)[1:-1] for c in s)
++
++
+ def _escape_re_range_char(c: str) -> str:
+     return rf"\{c}" if c in r"\^-][" else c
+ 
+@@ -333,7 +344,7 @@ def _flatten(ll: Iterable) -> list:
+         # Developer notes:
+         # - do not collapse this section of code, isinstance checks are done
+         # in optimal order
+-        if isinstance(i, str):
++        if isinstance(i, (str, bytes)):
+             ret.append(i)
+         elif isinstance(i, Iterable):
+             ret.extend(_flatten(i))
+@@ -343,12 +354,13 @@ def _flatten(ll: Iterable) -> list:
+ 
+ 
+ def _convert_escaped_numerics_to_char(s: str) -> str:
+-    if s == "0":
+-        return "\0"
+-    if s.isdigit() and len(s) == 3:
++    if s and len(s) <= 3 and all(c in "01234567" for c in s):
+         return chr(int(s, 8))
+-    elif s.startswith(("u", "x")):
+-        return chr(int(s[1:], 16))
++    elif s.startswith(("u", "U", "x")):
++        try:
++            return chr(int(s[1:], 16))
++        except (ValueError, OverflowError):
++            return "\\" + s
+     return s
+ 
+ 
+@@ -374,6 +386,12 @@ def make_compressed_re(
+         else:
+             yield namelist[0][0], [namelist[0][1:]]
+ 
++    # accept any iterable of words (including generators and sets)
++    if isinstance(word_list, str):
++        word_list = word_list.split()
++    else:
++        word_list = list(word_list)
++
+     if _level == 1:
+         if not word_list:
+             raise ValueError("no words given to make_compressed_re()")
