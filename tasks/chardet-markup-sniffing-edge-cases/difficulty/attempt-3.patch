@@ -1,0 +1,1241 @@
+diff --git a/src/chardet/__init__.py b/src/chardet/__init__.py
+index b852eea..3031aab 100644
+--- a/src/chardet/__init__.py
++++ b/src/chardet/__init__.py
+@@ -57,8 +57,8 @@ def detect(  # noqa: PLR0913
+     compat_names: bool = True,
+     include_encodings: Iterable[str] | None = None,
+     exclude_encodings: Iterable[str] | None = None,
+-    no_match_encoding: str = "cp1252",
+-    empty_input_encoding: str = "utf-8",
++    no_match_encoding: str | None = "cp1252",
++    empty_input_encoding: str | None = "utf-8",
+ ) -> DetectionDict:
+     """Detect the encoding of the given byte string.
+ 
+@@ -99,7 +99,9 @@ def detect(  # noqa: PLR0913
+     :param exclude_encodings: If given, remove these encodings from the
+         candidate set.
+     :param no_match_encoding: Encoding to return when no candidate survives
+-        the pipeline.  Defaults to ``"cp1252"``.  It is returned as given,
++        the pipeline.  Defaults to ``"cp1252"``.  ``None`` means no answer:
++        the result is ``encoding=None`` at confidence 0.0.
++        Otherwise it is returned as given,
+         at confidence 0.10, and is the one answer that is not checked
+         against the data: it is the caller's sentinel for "nothing fit".
+     :param empty_input_encoding: Encoding to return for empty input.  Defaults
+@@ -136,8 +138,8 @@ def detect_all(  # noqa: PLR0913
+     compat_names: bool = True,
+     include_encodings: Iterable[str] | None = None,
+     exclude_encodings: Iterable[str] | None = None,
+-    no_match_encoding: str = "cp1252",
+-    empty_input_encoding: str = "utf-8",
++    no_match_encoding: str | None = "cp1252",
++    empty_input_encoding: str | None = "utf-8",
+ ) -> list[DetectionDict]:
+     """Detect all possible encodings of the given byte string.
+ 
+@@ -167,7 +169,8 @@ def detect_all(  # noqa: PLR0913
+     :param exclude_encodings: If given, remove these encodings from the
+         candidate set.
+     :param no_match_encoding: Encoding to return when no candidate survives
+-        the pipeline.  Defaults to ``"cp1252"``.
++        the pipeline.  Defaults to ``"cp1252"``.  ``None`` means no answer:
++        the result is ``encoding=None`` at confidence 0.0.
+     :param empty_input_encoding: Encoding to return for empty input.  Defaults
+         to ``"utf-8"``.
+     :returns: A list of dictionaries, sorted by descending confidence, one
+diff --git a/src/chardet/_request.py b/src/chardet/_request.py
+index 6c60eea..5ff6d0f 100644
+--- a/src/chardet/_request.py
++++ b/src/chardet/_request.py
+@@ -58,6 +58,13 @@ def _resolve_prefer_superset(
+     return prefer_superset
+ 
+ 
++def _validate_optional_encoding(name: str | None, param_name: str) -> str | None:
++    """Validate a fallback encoding option, where ``None`` means "no answer"."""
++    if name is None:
++        return None
++    return _validate_encoding(name, param_name)
++
++
+ @dataclasses.dataclass(frozen=True, slots=True)
+ class DetectionRequest:
+     """The resolved options of one detection, and the work they drive.
+@@ -72,8 +79,8 @@ class DetectionRequest:
+     compat_names: bool = True
+     include_encodings: frozenset[str] | None = None
+     exclude_encodings: frozenset[str] | None = None
+-    no_match_encoding: str = "cp1252"
+-    empty_input_encoding: str = "utf-8"
++    no_match_encoding: str | None = "cp1252"
++    empty_input_encoding: str | None = "utf-8"
+ 
+     @classmethod
+     def resolve(  # noqa: PLR0913
+@@ -87,8 +94,8 @@ class DetectionRequest:
+         compat_names: bool = True,
+         include_encodings: Iterable[str] | None = None,
+         exclude_encodings: Iterable[str] | None = None,
+-        no_match_encoding: str = "cp1252",
+-        empty_input_encoding: str = "utf-8",
++        no_match_encoding: str | None = "cp1252",
++        empty_input_encoding: str | None = "utf-8",
+         stacklevel: int = 2,
+     ) -> DetectionRequest:
+         """Validate the public options and resolve them into a request.
+@@ -123,10 +130,10 @@ class DetectionRequest:
+             exclude_encodings=normalize_encodings(
+                 exclude_encodings, "exclude_encodings"
+             ),
+-            no_match_encoding=_validate_encoding(
++            no_match_encoding=_validate_optional_encoding(
+                 no_match_encoding, "no_match_encoding"
+             ),
+-            empty_input_encoding=_validate_encoding(
++            empty_input_encoding=_validate_optional_encoding(
+                 empty_input_encoding, "empty_input_encoding"
+             ),
+         )
+diff --git a/src/chardet/_utils.py b/src/chardet/_utils.py
+index e28472f..4aa3e72 100644
+--- a/src/chardet/_utils.py
++++ b/src/chardet/_utils.py
+@@ -41,6 +41,11 @@ MINIMUM_THRESHOLD: float = 0.20
+ _INCREMENTAL_DECODERS: dict[str, Callable[..., codecs.IncrementalDecoder]] = {}
+ 
+ 
++#: The UTF-8 incremental decoder class, whose deferred tail
++#: :func:`decodes_without_error` checks itself.
++_UTF8_DECODER: type = codecs.getincrementaldecoder("utf-8")
++
++
+ def _incremental_decoder(
+     encoding: str,
+ ) -> codecs.IncrementalDecoder | None:
+@@ -83,6 +88,48 @@ def count_deleted(data: bytes, table: bytes) -> int:
+     return count
+ 
+ 
++def _utf8_seq_len(byte: int) -> int:
++    """Sequence length a UTF-8 lead byte declares, or 0 for a non-lead."""
++    if 0xC2 <= byte <= 0xDF:
++        return 2
++    if 0xE0 <= byte <= 0xEF:
++        return 3
++    if 0xF0 <= byte <= 0xF4:
++        return 4
++    return 0
++
++
++def utf8_tail_completable(tail: bytes) -> bool:
++    """Whether *tail* is a cut-off sequence some continuation could complete.
++
++    *tail* starts at a lead byte whose declared length overruns the data.
++    Every byte present must be one that a well-formed sequence can hold in
++    its position: the second byte's range depends on the lead (no overlong
++    forms, no surrogates, nothing above U+10FFFF), and any later byte is a
++    plain continuation.  The check is explicit rather than left to the
++    decoder, whose handling of an incomplete final sequence differs between
++    Python implementations.
++    """
++    lead = tail[0]
++    seq_len = _utf8_seq_len(lead)
++    if not seq_len or len(tail) >= seq_len:
++        return False
++    if len(tail) > 1:
++        second = tail[1]
++        low, high = 0x80, 0xBF
++        if lead == 0xE0:
++            low = 0xA0
++        elif lead == 0xED:
++            high = 0x9F
++        elif lead == 0xF0:
++            low = 0x90
++        elif lead == 0xF4:
++            high = 0x8F
++        if not low <= second <= high:
++            return False
++    return all(0x80 <= b <= 0xBF for b in tail[2:])
++
++
+ def decodes_without_error(data: bytes, encoding: str) -> bool:
+     """Return ``True`` if *data* decodes cleanly under *encoding*.
+ 
+@@ -121,6 +168,13 @@ def decodes_without_error(data: bytes, encoding: str) -> bool:
+                 decoder.decode(data[pos : pos + _DECODE_CHUNK_SIZE], final=False)
+     except UnicodeError:
+         return False
++    if type(decoder) is _UTF8_DECODER:
++        # The UTF-8 decoder defers an incomplete final sequence without
++        # always checking that it could be completed (CPython defers a
++        # surrogate prefix such as ``ED A0``), so judge the tail here.
++        pending = decoder.getstate()[0]
++        if pending and not utf8_tail_completable(pending):
++            return False
+     return True
+ 
+ 
+diff --git a/src/chardet/cli.py b/src/chardet/cli.py
+index 5a0627c..ebd00a0 100644
+--- a/src/chardet/cli.py
++++ b/src/chardet/cli.py
+@@ -96,7 +96,11 @@ def main(argv: list[str] | None = None) -> None:
+     :param argv: Command-line arguments.  Defaults to ``sys.argv[1:]``.
+     """
+     parser = argparse.ArgumentParser(description="Detect character encoding of files.")
+-    parser.add_argument("files", nargs="*", help="Files to detect encoding of")
++    parser.add_argument(
++        "files",
++        nargs="*",
++        help="Files to detect encoding of (- reads standard input)",
++    )
+     parser.add_argument(
+         "--minimal", action="store_true", help="Output only the encoding name"
+     )
+@@ -193,51 +197,41 @@ def main(argv: list[str] | None = None) -> None:
+             empty_input_encoding=args.empty_input_encoding,
+         )
+ 
+-    if args.files:
+-        errors = 0
+-        for filepath in args.files:
+-            try:
+-                with Path(filepath).open("rb") as f:
+-                    # One byte past the cap lets detect() tell truncated
+-                    # input from input that ends exactly at the cap.  It
+-                    # does its own slicing to max_bytes.
+-                    data = f.read(DEFAULT_MAX_BYTES + 1)
+-            except OSError as e:
+-                print(f"chardetect: {filepath}: {e}", file=sys.stderr)
+-                errors += 1
+-                continue
+-            try:
+-                result = detect_bytes(data)
+-            except Exception as e:  # noqa: BLE001
+-                print(f"chardetect: {filepath}: detection failed: {e}", file=sys.stderr)
+-                errors += 1
+-                continue
+-            _print_result(
+-                result,
+-                filepath,
+-                minimal=args.minimal,
+-                language=args.language,
+-                mime_type=args.mime_type,
+-            )
+-        if errors == len(args.files):
+-            sys.exit(1)
+-    else:
+-        # Same reason as the file read above: one extra byte so detect()
+-        # can see that the input was truncated.
+-        data = sys.stdin.buffer.read(DEFAULT_MAX_BYTES + 1)
++    def read_operand(operand: str) -> bytes:
++        # One byte past the cap lets detect() tell truncated input from
++        # input that ends exactly at the cap.  It does its own slicing to
++        # max_bytes.  ``-`` is standard input, which is read but never
++        # closed: it belongs to the caller.
++        if operand == "-":
++            return sys.stdin.buffer.read(DEFAULT_MAX_BYTES + 1)
++        with Path(operand).open("rb") as f:
++            return f.read(DEFAULT_MAX_BYTES + 1)
++
++    operands = args.files or ["-"]
++    errors = 0
++    for operand in operands:
++        label = "stdin" if operand == "-" else operand
++        try:
++            data = read_operand(operand)
++        except OSError as e:
++            print(f"chardetect: {label}: {e}", file=sys.stderr)
++            errors += 1
++            continue
+         try:
+             result = detect_bytes(data)
+         except Exception as e:  # noqa: BLE001
+-            print(f"chardetect: stdin: detection failed: {e}", file=sys.stderr)
+-            sys.exit(1)
++            print(f"chardetect: {label}: detection failed: {e}", file=sys.stderr)
++            errors += 1
++            continue
+         _print_result(
+             result,
+-            "stdin",
++            label,
+             minimal=args.minimal,
+             language=args.language,
+             mime_type=args.mime_type,
+         )
+-
++    if errors == len(operands):
++        sys.exit(1)
+ 
+ if __name__ == "__main__":  # pragma: no cover
+     main()
+diff --git a/src/chardet/detector.py b/src/chardet/detector.py
+index 2a98294..e0096e3 100644
+--- a/src/chardet/detector.py
++++ b/src/chardet/detector.py
+@@ -49,8 +49,8 @@ class UniversalDetector:
+         compat_names: bool = True,
+         include_encodings: Iterable[str] | None = None,
+         exclude_encodings: Iterable[str] | None = None,
+-        no_match_encoding: str = "cp1252",
+-        empty_input_encoding: str = "utf-8",
++        no_match_encoding: str | None = "cp1252",
++        empty_input_encoding: str | None = "utf-8",
+     ) -> None:
+         """Initialize the detector.
+ 
+@@ -75,7 +75,8 @@ class UniversalDetector:
+         :param exclude_encodings: If given, remove these encodings from the
+             candidate set.
+         :param no_match_encoding: Encoding to return when no candidate
+-            survives the pipeline.  Defaults to ``"cp1252"``.
++            survives the pipeline.  Defaults to ``"cp1252"``.  ``None`` means
++            no answer: the result is ``encoding=None`` at confidence 0.0.
+         :param empty_input_encoding: Encoding to return for empty input.
+             Defaults to ``"utf-8"``.
+         """
+diff --git a/src/chardet/pipeline/escape.py b/src/chardet/pipeline/escape.py
+index 15a78ad..b8050e9 100644
+--- a/src/chardet/pipeline/escape.py
++++ b/src/chardet/pipeline/escape.py
+@@ -10,6 +10,7 @@ this module is compiled with mypyc, which does not support PEP 563 string
+ annotations.
+ """
+ 
++import bisect
+ import functools
+ 
+ from chardet._unicode_scripts import BMP_SCRIPT_RUNS, SCRIPTS
+@@ -142,6 +143,8 @@ _EMAIL_DOMAIN: frozenset[int] = frozenset(
+ )
+ # Longest local part RFC 5321 allows, which bounds the scan for the ``@``.
+ _EMAIL_LOCAL_MAX: int = 64
++# Longest domain label RFC 1035 allows, which bounds the scan for the dot.
++_EMAIL_LABEL_MAX: int = 63
+ 
+ 
+ def _is_email_subaddress(data: bytes, pos: int) -> bool:
+@@ -152,8 +155,9 @@ def _is_email_subaddress(data: bytes, pos: int) -> bool:
+     that can pass every UTF-7 check by accident (``+API`` decodes to one
+     Latin-1 letter).  The shape asked for is a local-part byte before the
+     ``+``, local-part bytes up to an ``@``, and a domain with a dot in it.
+-    The scan stops at the longest local part an address may have, so it
+-    costs a constant amount per ``+``.
++    The scans stop at the longest local part (64 bytes) and the longest
++    first domain label (63 bytes) an address may have, so the check costs
++    a constant amount per ``+`` however long the window is.
+     """
+     if pos == 0 or data[pos - 1] not in _EMAIL_LOCAL:
+         return False
+@@ -166,9 +170,12 @@ def _is_email_subaddress(data: bytes, pos: int) -> bool:
+         return False
+     i += 1
+     label = i
+-    while i < n and data[i] in _EMAIL_DOMAIN:
++    stop = min(n, label + _EMAIL_LABEL_MAX + 1)
++    while i < stop and data[i] in _EMAIL_DOMAIN:
+         i += 1
+-    if i == label or i + 1 >= n or data[i] != 0x2E:  # '.'
++    if i == label or i - label > _EMAIL_LABEL_MAX:
++        return False
++    if i + 1 >= n or data[i] != 0x2E:  # '.'
+         return False
+     return data[i + 1] in _EMAIL_DOMAIN
+ 
+@@ -293,17 +300,107 @@ def _single_unit(b64_data: bytes) -> int:
+     ) >> 2
+ 
+ 
++# The Recommended Scripts of Unicode UAX #31 (Table 5), plus the scripts
++# every script is written with.  A lone shifted character from any other
++# script (Glagolitic, Runic, Old Italic, ...) is what an accidental ASCII
++# run like ``+LAY`` decodes to, not what a UTF-7 encoder emits for text.
++_RECOMMENDED_SCRIPTS: frozenset[str] = frozenset(
++    {
++        "Common",
++        "Inherited",
++        "Arabic",
++        "Armenian",
++        "Bengali",
++        "Bopomofo",
++        "Cyrillic",
++        "Devanagari",
++        "Ethiopic",
++        "Georgian",
++        "Greek",
++        "Gujarati",
++        "Gurmukhi",
++        "Han",
++        "Hangul",
++        "Hebrew",
++        "Hiragana",
++        "Kannada",
++        "Katakana",
++        "Khmer",
++        "Lao",
++        "Latin",
++        "Malayalam",
++        "Myanmar",
++        "Oriya",
++        "Sinhala",
++        "Tamil",
++        "Telugu",
++        "Thaana",
++        "Thai",
++        "Tibetan",
++    }
++)
++
++# Han and Hangul span tens of thousands of code points, most of them rare;
++# a lone one counts only if a national character set every East Asian
++# encoder supports holds it: GB 2312, Big5, JIS X 0208 (the double-byte
++# half of Shift_JIS) or KS X 1001 (EUC-KR).
++_COMMON_CJK_CODECS: tuple[str, ...] = ("gb2312", "big5", "shift_jis", "euc_kr")
++
++# Conjoining Hangul jamo: the building blocks of syllables, never written
++# alone in text (U+1100..U+11FF, U+A960..U+A97F, U+D7B0..U+D7FF).
++_CONJOINING_JAMO: tuple[tuple[int, int], ...] = (
++    (0x1100, 0x11FF),
++    (0xA960, 0xA97F),
++    (0xD7B0, 0xD7FF),
++)
++
++
++@functools.cache
++def _bmp_script_starts() -> tuple[int, ...]:
++    """The first code point of each run in ``BMP_SCRIPT_RUNS``."""
++    return tuple(first for first, _ in BMP_SCRIPT_RUNS)
++
++
++def _bmp_script(unit: int) -> str:
++    """The Unicode Script property of the BMP code point *unit*."""
++    index = bisect.bisect_right(_bmp_script_starts(), unit) - 1
++    return SCRIPTS[BMP_SCRIPT_RUNS[index][1]]
++
++
++def _in_common_cjk_charset(char: str) -> bool:
++    """Whether *char* is a double-byte character of a common CJK charset."""
++    for codec in _COMMON_CJK_CODECS:
++        try:
++            encoded = char.encode(codec)
++        except UnicodeError:
++            continue
++        # EUC-KR spells syllables outside KS X 1001 as eight-byte jamo
++        # sequences; only a two-byte code is in the character set itself.
++        if len(encoded) == 2:
++            return True
++    return False
++
++
+ def _plausible_lone_unit(unit: int) -> bool:
+-    """Script ranges where a lone shifted character plausibly occurs."""
+-    return (
+-        0x0080 <= unit <= 0x07FF  # Latin supp. .. Arabic
+-        or 0x0E00 <= unit <= 0x0FFF  # Thai, Lao, Tibetan
+-        or 0x2000 <= unit <= 0x2BFF  # punctuation .. arrows (em dash, euro)
+-        or 0x3000 <= unit <= 0x30FF  # CJK punctuation, kana
+-        or 0x4E00 <= unit <= 0x9FFF  # CJK unified
+-        or 0xAC00 <= unit <= 0xD7A3  # Hangul
+-        or 0xFF00 <= unit <= 0xFFEF  # fullwidth forms
+-    )
++    """Whether a shifted run decoding to the single code unit *unit* is text.
++
++    The character's script must be one of the Recommended Scripts of UAX
++    #31, or Common or Inherited.  A Han or Hangul character must also be
++    in GB 2312, Big5, JIS X 0208 or KS X 1001.  ASCII (which UTF-7 never
++    needs to shift), unassigned, private-use, surrogate and noncharacter
++    code points (script ``Unknown``) and conjoining Hangul jamo never
++    qualify.
++    """
++    if unit < 0x80 or unit > 0xFFFF:
++        return False
++    if any(first <= unit <= last for first, last in _CONJOINING_JAMO):
++        return False
++    script = _bmp_script(unit)
++    if script not in _RECOMMENDED_SCRIPTS:
++        return False
++    if script in ("Han", "Hangul"):
++        return _in_common_cjk_charset(chr(unit))
++    return True
+ 
+ 
+ def _has_valid_utf7_sequences(data: bytes, max_start: int, max_end: int) -> bool:
+@@ -383,15 +480,11 @@ def _has_valid_utf7_sequences(data: bytes, max_start: int, max_end: int) -> bool
+         # byte, or end of data — all per RFC 2152.
+         if b64_len >= 3 and _is_valid_utf7_b64(b64_data):
+             # Guard D: a block encoding a *single* code unit — with or
+-            # without a dash terminator — must decode into a script range
+-            # where a lone shifted character plausibly occurs.  The corpus's
+-            # single-unit blocks live in Latin/Greek/Cyrillic/Hebrew/Arabic
+-            # supplements, Thai, general punctuation through arrows (em
+-            # dashes and ellipses dominate), CJK, kana, Hangul, and
+-            # fullwidth forms.  An accidental uppercase run like "+LAY"
+-            # (issue #371) decodes to U+2C06, Glagolitic — no genuine lone
+-            # block in 149 corpus files lands in such a range.  Multi-unit
+-            # blocks are left to the shared-script check in
++            # without a dash terminator — must decode to a character that
++            # is plausible in real text (see ``_plausible_lone_unit``).  An
++            # accidental uppercase run like "+LAY" (issue #371) decodes to
++            # U+2C06, Glagolitic, which is not a Recommended Script.
++            # Multi-unit blocks are left to the shared-script check in
+             # ``_is_valid_utf7_b64``.
+             if (b64_len * 6) // 16 == 1:
+                 unit = _single_unit(b64_data)
+diff --git a/src/chardet/pipeline/magic.py b/src/chardet/pipeline/magic.py
+index 8ce0d5d..9368aaf 100644
+--- a/src/chardet/pipeline/magic.py
++++ b/src/chardet/pipeline/magic.py
+@@ -19,7 +19,6 @@ _MAGIC_NUMBERS: tuple[tuple[bytes, str], ...] = (
+     (b"II\x2a\x00", "image/tiff"),
+     (b"8BPS", "image/vnd.adobe.photoshop"),
+     (b"qoif", "image/qoi"),
+-    (b"BM", "image/bmp"),
+     (b"\xff\xd8\xff", "image/jpeg"),
+     # JPEG XL: 12-byte container signature (must precede the 2-byte codestream)
+     (
+@@ -68,6 +67,49 @@ _MAGIC_NUMBERS: tuple[tuple[bytes, str], ...] = (
+     (b"\x00\x01\x00\x00", "font/ttf"),
+ )
+ 
++# Signatures of four bytes or fewer made only of printable ASCII (``MZ``,
++# ``BZh``, ``ID3``, ``OggS``, ...) are also the first letters of ordinary
++# words.  A window that starts with one is binary only when its first
++# :data:`_TEXT_CHECK_LIMIT` bytes hold a control byte that text does not use:
++# anything below 0x20 except tab, LF and CR, plus DEL.  Every such format
++# puts one there (a length, a version, a flag byte, NUL padding).
++_TEXT_CHECK_LIMIT = 64
++_NON_TEXT_CONTROLS: bytes = (
++    bytes(b for b in range(0x20) if b not in (0x09, 0x0A, 0x0D)) + b"\x7f"
++)
++
++
++def _is_textlike_signature(prefix: bytes) -> bool:
++    """Whether *prefix* is a short signature that text can begin with."""
++    return len(prefix) <= 4 and all(0x20 <= b < 0x7F for b in prefix)
++
++
++# BMP: ``BM`` is two letters, so it counts only ahead of a real header: the
++# 14-byte file header (size, two reserved words, pixel-data offset) and the
++# size field of a known DIB header, with the pixel data starting past both.
++_BMP_SIGNATURE = b"BM"
++_BMP_DIB_HEADER_SIZES: frozenset[int] = frozenset({12, 16, 40, 52, 56, 64, 108, 124})
++_BMP_FILE_HEADER_SIZE = 14
++
++
++def _is_bmp(data: bytes) -> bool:
++    """Whether *data* starts with ``BM`` and a valid BMP header."""
++    if not data.startswith(_BMP_SIGNATURE):
++        return False
++    if len(data) < _BMP_FILE_HEADER_SIZE + 4:
++        return False
++    file_size = int.from_bytes(data[2:6], "little")
++    pixel_offset = int.from_bytes(data[10:14], "little")
++    dib_size = int.from_bytes(data[14:18], "little")
++    if dib_size not in _BMP_DIB_HEADER_SIZES:
++        return False
++    if pixel_offset < _BMP_FILE_HEADER_SIZE + dib_size:
++        return False
++    # Some writers leave the file size at zero; any other value has to
++    # cover the headers.
++    return file_size == 0 or file_size >= pixel_offset
++
++
+ # TAR archives have "ustar" at offset 257
+ _TAR_OFFSET = 257
+ _TAR_SIGNATURES: tuple[bytes, ...] = (b"ustar\x00", b"ustar ")
+@@ -263,9 +305,23 @@ def detect_magic(data: bytes) -> DetectionResult | None:
+             return _make_result("application/x-mach-binary")
+         return _make_result("application/java-vm")
+ 
++    # BMP — ``BM`` only ahead of a valid header (text can start "BM").
++    if _is_bmp(data):
++        return _make_result("image/bmp")
++
+     # Fixed-offset magic numbers (all at offset 0)
++    has_controls: bool | None = None
+     for prefix, mime in _MAGIC_NUMBERS:
+         if data.startswith(prefix):
++            if _is_textlike_signature(prefix):
++                if has_controls is None:
++                    head = data[:_TEXT_CHECK_LIMIT]
++                    has_controls = len(head.translate(None, _NON_TEXT_CONTROLS)) < len(
++                        head
++                    )
++                if not has_controls:
++                    # Text that happens to begin with the signature.
++                    continue
+             return _make_result(mime)
+ 
+     # TAR archive — "ustar" at offset 257
+diff --git a/src/chardet/pipeline/markup.py b/src/chardet/pipeline/markup.py
+index 86a6c0c..f6da7bb 100644
+--- a/src/chardet/pipeline/markup.py
++++ b/src/chardet/pipeline/markup.py
+@@ -59,24 +59,31 @@ _SELF_CONTRADICTING_LABELS = frozenset(
+     {"utf-16", "utf-16-be", "utf-16-le", "utf-32", "utf-32-be", "utf-32-le"}
+ )
+ 
+-# A tag scan stops at the next ``<`` as well as at ``>``.  A tag that never
+-# closes is not a declaration either way, but with ``[^>]`` every unclosed
+-# ``<meta`` ran to the end of the head before failing, and a head made of
+-# nothing else cost a thousand times a normal one.  The price is a literal
+-# ``<`` inside an attribute value, which hides that one tag.
+-_XML_ENCODING_RE = re.compile(
+-    rb"""<\?xml\s[^<>]*encoding\s*=\s*['"]([^'"]+)['"]""", re.IGNORECASE
+-)
+-_META_TAG_RE = re.compile(rb"<meta\b([^<>]*)>", re.IGNORECASE)
+-# DOTALL so a quoted value may span lines.
+-_ATTR_RE = re.compile(
+-    rb"""([^\s=/>]+)(?:\s*=\s*(?:(["'])(.*?)\2|([^\s>"']+)))?""",
+-    re.IGNORECASE | re.DOTALL,
+-)
+-_CONTENT_CHARSET_RE = re.compile(
+-    rb"""charset[\t\n\f\r ]*=[\t\n\f\r ]*(?:(["'])([^"']+)\1|([^\s;"']+))""",
+-    re.IGNORECASE,
++# Labels that no browser decodes a page with, whatever declares them:
++# UTF-7 (dropped from every browser as an XSS vector) and HZ-GB-2312 (the
++# WHATWG "replacement" encoding).  A page cannot opt into either.
++_IGNORED_LABELS = frozenset({"utf-7", "hz"})
++
++# ASCII whitespace as the WHATWG prescan defines it.
++_PRESCAN_WHITESPACE = frozenset(b"\t\n\x0c\r ")
++_GT = 0x3E
++_SLASH = 0x2F
++_EQUALS = 0x3D
++_QUOTES = frozenset(b"\"'")
++# What ends an unquoted label in a meta ``content`` value.
++_VALUE_TERMINATORS = _PRESCAN_WHITESPACE | {0x3B}
++_ASCII_LETTERS = frozenset(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz")
++
++# The XML declaration: ``<?xml`` and whitespace, then pseudo-attributes.
++# Each value is consumed whole, so an ``encoding=`` inside a quoted value
++# is data, not the declaration's encoding.
++_XML_DECL_START_RE = re.compile(rb"<\?xml[\t\n\r ]", re.IGNORECASE)
++_XML_PSEUDO_ATTR_RE = re.compile(
++    rb"""[\t\n\r ]*([^\t\n\r =?<>"']+)[\t\n\r ]*=[\t\n\r ]*"""
++    rb"""(?:"([^"]*)"|'([^']*)'|([^\t\n\r ?<>"']+))"""
+ )
++_XML_WHITESPACE = b"\t\n\r "
++_UTF8_BOM = b"\xef\xbb\xbf"
+ 
+ # PEP 263: encoding declaration in the first two lines of a Python file.
+ # https://peps.python.org/pep-0263/
+@@ -210,30 +217,6 @@ def _pep263_declaration(data: bytes) -> Declaration | None:
+     return Declaration(_pep263_encoding(raw_name), "text/x-python")
+ 
+ 
+-def _strip_comments(head: bytes) -> bytes:
+-    """Return *head* without its ``<!-- -->`` comments.
+-
+-    A declaration inside a comment is not a declaration, and the WHATWG
+-    prescan skips comments for that reason.  As in the prescan, the dashes
+-    that open a comment may also close it (``<!-->`` is a whole comment),
+-    and a comment that never closes runs to the end of the head.
+-    """
+-    start = head.find(b"<!--")
+-    if start < 0:
+-        return head
+-    parts: list[bytes] = []
+-    pos = 0
+-    while start >= 0:
+-        parts.append(head[pos:start])
+-        end = head.find(b"-->", start + 2)
+-        if end < 0:
+-            return b"".join(parts)
+-        pos = end + 3
+-        start = head.find(b"<!--", pos)
+-    parts.append(head[pos:])
+-    return b"".join(parts)
+-
+-
+ def _markup_encoding(raw_name: str) -> str | None:
+     """Resolve a charset label found in ASCII-compatible markup."""
+     if raw_name.lower() == "x-user-defined":
+@@ -244,48 +227,301 @@ def _markup_encoding(raw_name: str) -> str | None:
+     return encoding
+ 
+ 
+-def _meta_attributes(body: bytes) -> dict[bytes, bytes]:
+-    """Return the attributes of one meta tag, lowercased by name."""
+-    attrs: dict[bytes, bytes] = {}
+-    for match in _ATTR_RE.finditer(body):
+-        name = match.group(1).lower()
+-        if name in attrs:
++def _is_ignored_ascii_label(encoding: str | None) -> bool:
++    """Whether a label read out of ASCII-compatible bytes is to be ignored.
++
++    UTF-7 and HZ-GB-2312 are labels no browser decodes a page with.  An
++    EBCDIC label contradicts the scan that found it: EBCDIC text does not
++    spell ``charset`` in ASCII bytes.  Real EBCDIC documents are read by
++    :func:`_iter_ebcdic_declarations`, which decodes the head first.
++    """
++    if encoding is None:
++        return False
++    if encoding in _IGNORED_LABELS:
++        return True
++    return bool(REGISTRY[encoding].era & EncodingEra.MAINFRAME)
++
++
++def _resolve_ascii_label(raw: bytes) -> tuple[bool, str | None]:
++    """Resolve a label from ASCII-compatible markup.
++
++    :returns: ``(usable, encoding)``.  *usable* is ``False`` when the
++        label is not a declaration at all: not ASCII, empty, or one that
++        is ignored (see :func:`_is_ignored_ascii_label`).  Otherwise
++        *encoding* is the registry name, or ``None`` for an unknown label.
++    """
++    raw_name = _ascii_label(raw)
++    if not raw_name:
++        return (False, None)
++    encoding = _markup_encoding(raw_name)
++    if _is_ignored_ascii_label(encoding):
++        return (False, None)
++    return (True, encoding)
++
++
++def _skip_comment(head: bytes, pos: int) -> int:
++    """Return the position just past the comment that opens at *pos*.
++
++    As in the WHATWG prescan, the dashes that open a comment may also
++    close it (``<!-->`` is a whole comment).  Returns ``-1`` when the
++    comment never closes, which hides the rest of the head.
++    """
++    end = head.find(b"-->", pos + 2)
++    if end < 0:
++        return -1
++    return end + 3
++
++
++def _xml_declaration(head: bytes) -> Declaration | None:
++    """Return the encoding declared by an XML declaration at the start.
++
++    The declaration counts only at the start of the document: after an
++    optional UTF-8 byte order mark, whitespace and comments, but not after
++    a doctype, a tag or text.  Anywhere else it is content.
++    """
++    pos = len(_UTF8_BOM) if head.startswith(_UTF8_BOM) else 0
++    n = len(head)
++    while True:
++        while pos < n and head[pos] in _XML_WHITESPACE:
++            pos += 1
++        if head.startswith(b"<!--", pos):
++            pos = _skip_comment(head, pos)
++            if pos < 0:
++                return None
+             continue
+-        value = match.group(3)
+-        if value is None:
+-            value = match.group(4)
+-        if value is not None:
+-            attrs[name] = value
+-    return attrs
+-
+-
+-def _iter_html_charsets(head: bytes) -> Iterator[bytes]:
+-    """Yield charset labels from real meta declarations, in document order.
+-
+-    ``charset=`` inside some other attribute (a refresh URL, a description)
+-    is not a declaration. A declaration is a ``charset`` attribute, or the
+-    ``charset`` parameter of an ``http-equiv="content-type"`` tag.
+-    ``name="content-type"`` is wrong by the spec but common enough in the
+-    wild that it counts too.
++        break
++    start = _XML_DECL_START_RE.match(head, pos)
++    if start is None:
++        return None
++    pos = start.end()
++    while True:
++        attr = _XML_PSEUDO_ATTR_RE.match(head, pos)
++        if attr is None:
++            return None
++        pos = attr.end()
++        if attr.group(1).lower() != b"encoding":
++            continue
++        raw = attr.group(2) if attr.group(2) is not None else attr.group(3)
++        if raw is None:
++            # An unquoted encoding is not a declaration.
++            return None
++        raw_name = _ascii_label(raw)
++        if raw_name is None:
++            return None
++        if not raw_name:
++            return Declaration(None, "text/xml")
++        encoding = _markup_encoding(raw_name)
++        if _is_ignored_ascii_label(encoding):
++            return None
++        return Declaration(encoding, "text/xml")
++
++
++class _Attribute(NamedTuple):
++    """One attribute read by the prescan's "get an attribute" step.
++
++    :ivar name: The lowercased name, empty when there are no more
++        attributes in the tag.
++    :ivar value: The lowercased value, empty when it has none.
++    :ivar end: Where scanning resumes, or ``-1`` when the head ran out
++        (which aborts the prescan).
+     """
+-    for tag in _META_TAG_RE.finditer(head):
+-        attrs = _meta_attributes(tag.group(1))
+-        charset = attrs.get(b"charset")
+-        if charset is not None and charset.strip():
+-            yield charset
++
++    name: bytes
++    value: bytes
++    end: int
++
++
++_ABORT = _Attribute(b"", b"", -1)
++
++
++def _get_attribute(head: bytes, pos: int) -> _Attribute:  # noqa: C901, PLR0912
++    """Read the attribute at *pos* the way the WHATWG prescan does.
++
++    Quoted values are consumed whole, so a ``<``, ``>`` or ``<meta ...>``
++    inside one is data and does not end the tag.
++    """
++    n = len(head)
++    while pos < n and (head[pos] in _PRESCAN_WHITESPACE or head[pos] == _SLASH):
++        pos += 1
++    if pos >= n:
++        return _ABORT
++    if head[pos] == _GT:
++        return _Attribute(b"", b"", pos)
++    name = bytearray()
++    while True:
++        if pos >= n:
++            return _ABORT
++        c = head[pos]
++        if c == _EQUALS and name:
++            pos += 1
++            break
++        if c in _PRESCAN_WHITESPACE:
++            while pos < n and head[pos] in _PRESCAN_WHITESPACE:
++                pos += 1
++            if pos >= n:
++                return _ABORT
++            if head[pos] != _EQUALS:
++                return _Attribute(bytes(name).lower(), b"", pos)
++            pos += 1
++            break
++        if c in (_SLASH, _GT):
++            return _Attribute(bytes(name).lower(), b"", pos)
++        name.append(c)
++        pos += 1
++    lowered = bytes(name).lower()
++    while pos < n and head[pos] in _PRESCAN_WHITESPACE:
++        pos += 1
++    if pos >= n:
++        return _ABORT
++    c = head[pos]
++    if c in _QUOTES:
++        end = head.find(bytes((c,)), pos + 1)
++        if end < 0:
++            return _ABORT
++        return _Attribute(lowered, head[pos + 1 : end].lower(), end + 1)
++    if c == _GT:
++        return _Attribute(lowered, b"", pos)
++    start = pos
++    while pos < n and head[pos] not in _PRESCAN_WHITESPACE and head[pos] != _GT:
++        pos += 1
++    if pos >= n:
++        return _ABORT
++    return _Attribute(lowered, head[start:pos].lower(), pos)
++
++
++def _content_charset(content: bytes) -> bytes | None:
++    """Extract the charset label from a meta ``content`` value.
++
++    The WHATWG "extract a character encoding from a meta element" steps:
++    the first ``charset`` followed by ``=`` gives the label, quoted (up to
++    the matching quote, or nothing when it is unmatched) or unquoted (up
++    to whitespace or ``;``).  *content* is already lowercased.
++    """
++    n = len(content)
++    pos = 0
++    while True:
++        found = content.find(b"charset", pos)
++        if found < 0:
++            return None
++        pos = found + 7
++        while pos < n and content[pos] in _PRESCAN_WHITESPACE:
++            pos += 1
++        if pos >= n or content[pos] != _EQUALS:
+             continue
+-        equiv = attrs.get(b"http-equiv")
+-        if equiv is None:
+-            equiv = attrs.get(b"name")
+-        content = attrs.get(b"content")
++        pos += 1
++        while pos < n and content[pos] in _PRESCAN_WHITESPACE:
++            pos += 1
++        if pos >= n:
++            return None
++        c = content[pos]
++        if c in _QUOTES:
++            end = content.find(bytes((c,)), pos + 1)
++            if end < 0:
++                return None
++            return content[pos + 1 : end]
++        end = pos
++        while end < n and content[end] not in _VALUE_TERMINATORS:
++            end += 1
++        return content[pos:end]
++
++
++def _meta_declaration(attrs: list[tuple[bytes, bytes]]) -> Declaration | None:
++    """Decide what one meta tag declares, as the WHATWG prescan does.
++
++    Only the first occurrence of each attribute counts, even when it has
++    no value.  A ``charset`` attribute declares its label; otherwise the
++    ``charset`` parameter of ``content`` counts when the tag also has
++    ``http-equiv="content-type"`` (or ``name="content-type"``, wrong by the
++    spec but common enough in the wild).
++    """
++    seen: set[bytes] = set()
++    got_pragma = False
++    need_pragma: bool | None = None
++    # ``None``: no charset yet.  ``(False, None)``: a failed one.
++    charset: tuple[bool, str | None] | None = None
++    for name, value in attrs:
++        if name in seen:
++            continue
++        seen.add(name)
++        if name in (b"http-equiv", b"name"):
++            if value.strip() == b"content-type":
++                got_pragma = True
++        elif name == b"content":
++            if charset is None:
++                label = _content_charset(value)
++                if label is not None:
++                    usable, encoding = _resolve_ascii_label(label)
++                    if usable and encoding is not None:
++                        charset = (True, encoding)
++                        need_pragma = True
++        elif name == b"charset":
++            charset = _resolve_ascii_label(value)
++            need_pragma = False
++    if need_pragma is None or charset is None:
++        return None
++    if need_pragma and not got_pragma:
++        return None
++    usable, encoding = charset
++    if not usable:
++        return None
++    return Declaration(encoding, "text/html")
++
++
++def _iter_meta_declarations(head: bytes) -> Iterator[Declaration]:  # noqa: C901
++    """Yield the meta declarations in *head*, in document order.
++
++    This is the WHATWG prescan, except that it goes on past the first
++    declaration so the stage can fall back to a later one.  Comments are
++    skipped; every tag's attributes are read with quoted values as data;
++    ``<!...>``, ``</...>`` and ``<?...>`` run to the next ``>``.  When
++    the head runs out inside a tag, the scan ends, as the prescan aborts.
++    """
++    n = len(head)
++    pos = head.find(b"<")
++    while 0 <= pos < n:
++        if head.startswith(b"<!--", pos):
++            pos = _skip_comment(head, pos)
++            if pos < 0:
++                return
++            pos = head.find(b"<", pos)
++            continue
++        nxt = head[pos + 1] if pos + 1 < n else -1
+         if (
+-            equiv is not None
+-            and content is not None
+-            and equiv.strip().lower() == b"content-type"
++            head[pos + 1 : pos + 5].lower() == b"meta"
++            and pos + 5 < n
++            and (head[pos + 5] in _PRESCAN_WHITESPACE or head[pos + 5] == _SLASH)
++        ):
++            pos += 5
++            attrs: list[tuple[bytes, bytes]] = []
++            while True:
++                attr = _get_attribute(head, pos)
++                if attr.end < 0:
++                    return
++                pos = attr.end
++                if not attr.name:
++                    break
++                attrs.append((attr.name, attr.value))
++            declaration = _meta_declaration(attrs)
++            if declaration is not None:
++                yield declaration
++        elif nxt in _ASCII_LETTERS or (
++            nxt == _SLASH and pos + 2 < n and head[pos + 2] in _ASCII_LETTERS
+         ):
+-            found = _CONTENT_CHARSET_RE.search(content)
+-            if found:
+-                yield found.group(2) if found.group(1) else found.group(3)
++            pos += 1
++            while pos < n and head[pos] not in _PRESCAN_WHITESPACE and head[pos] != _GT:
++                pos += 1
++            while True:
++                attr = _get_attribute(head, pos)
++                if attr.end < 0:
++                    return
++                pos = attr.end
++                if not attr.name:
++                    break
++        elif nxt in (0x21, _SLASH, 0x3F):  # ``<!``, ``</``, ``<?``
++            pos = head.find(b">", pos + 2)
++            if pos < 0:
++                return
++        pos = head.find(b"<", pos + 1)
+ 
+ 
+ def iter_declarations(data: bytes) -> Iterator[Declaration]:
+@@ -293,18 +529,23 @@ def iter_declarations(data: bytes) -> Iterator[Declaration]:
+ 
+     The scan order is the order a reader honors them in:
+ 
+-    1. ``<?xml ... encoding="..."?>``
++    1. ``<?xml ... encoding="..."?>``, only at the start of the document
++       (after a BOM, whitespace or comments at most)
+     2. ``<meta charset="...">`` and ``<meta http-equiv="Content-Type"
+        content="...; charset=...">`` (also with ``name`` in place of
+-       ``http-equiv``), in document order
++       ``http-equiv``), in document order, read the way the WHATWG
++       prescan reads them
+     3. declarations inside EBCDIC-encoded markup, when the head is
+        dominated by high bytes
+     4. PEP 263 ``# -*- coding: ... -*-`` (first two lines only)
+ 
+-    Markup inside ``<!-- -->`` comments is not scanned.  A UTF-16 or UTF-32
+-    label is read as UTF-8 and ``x-user-defined`` as windows-1252, as in the
+-    WHATWG prescan, since a declaration found in ASCII bytes cannot be
+-    describing UTF-16 text.  A label that is not ASCII is skipped.
++    Markup inside ``<!-- -->`` comments is not scanned, and quoted
++    attribute values are data.  A UTF-16 or UTF-32 label is read as UTF-8
++    and ``x-user-defined`` as windows-1252, as in the WHATWG prescan, since
++    a declaration found in ASCII bytes cannot be describing UTF-16 text.
++    A label that is not ASCII is skipped, and so is one no browser decodes
++    a page with (UTF-7, HZ-GB-2312) or an EBCDIC label found in ASCII
++    bytes, which the scan that found it contradicts.
+ 
+     This is parsing only: nothing here decodes the window, so whether a
+     declaration is believable is left to :func:`detect_markup_charset`.
+@@ -317,25 +558,18 @@ def iter_declarations(data: bytes) -> Iterator[Declaration]:
+     if not data:
+         return
+ 
+-    head = _strip_comments(data[:_SCAN_LIMIT])
++    head = data[:_SCAN_LIMIT]
+ 
+-    match = _XML_ENCODING_RE.search(head)
+-    if match:
+-        raw_name = _ascii_label(match.group(1))
+-        if raw_name is not None:
+-            yield Declaration(
+-                _markup_encoding(raw_name) if raw_name else None, "text/xml"
+-            )
++    xml = _xml_declaration(head)
++    if xml is not None:
++        yield xml
+ 
+-    for raw in _iter_html_charsets(head):
+-        raw_name = _ascii_label(raw)
+-        if raw_name is not None:
+-            yield Declaration(_markup_encoding(raw_name), "text/html")
++    yield from _iter_meta_declarations(head)
+ 
+     yield from _iter_ebcdic_declarations(data)
+ 
+     pep263 = _pep263_declaration(data)
+-    if pep263 is not None:
++    if pep263 is not None and not _is_ignored_ascii_label(pep263.encoding):
+         yield pep263
+ 
+ 
+diff --git a/src/chardet/pipeline/orchestrator.py b/src/chardet/pipeline/orchestrator.py
+index df45bed..e0e7100 100644
+--- a/src/chardet/pipeline/orchestrator.py
++++ b/src/chardet/pipeline/orchestrator.py
+@@ -54,7 +54,7 @@ _STAT_SCORE_MAX_BYTES = 16384
+ 
+ 
+ def _make_fallback_or_none(
+-    encoding: str,
++    encoding: str | None,
+     allowed: frozenset[str],
+     param_name: str,
+     stacklevel: int = 6,
+@@ -65,7 +65,12 @@ def _make_fallback_or_none(
+     DetectionRequest.run() -> run_pipeline() -> _run_pipeline_core() ->
+     _make_fallback_or_none().  A caller one frame deeper
+     (:func:`_hold_validity_past_cap`) passes 7.
++
++    An *encoding* of ``None`` is the caller asking for no answer in this
++    case, so it gives ``encoding=None`` without a warning.
+     """
++    if encoding is None:
++        return [_NONE_RESULT]
+     if encoding not in allowed:
+         warnings.warn(
+             f"{param_name} {encoding!r} is excluded by "
+@@ -82,7 +87,7 @@ def _hold_validity_past_cap(
+     evidence: bytes,
+     results: list[DetectionResult],
+     allowed: frozenset[str],
+-    no_match_encoding: str,
++    no_match_encoding: str | None,
+ ) -> list[DetectionResult]:
+     """Keep the validity contract for the part of the window past the evidence cap.
+ 
+@@ -271,8 +276,8 @@ def _run_pipeline_core(  # noqa: PLR0913, PLR0915
+     *,
+     include_encodings: frozenset[str] | None = None,
+     exclude_encodings: frozenset[str] | None = None,
+-    no_match_encoding: str = "cp1252",
+-    empty_input_encoding: str = "utf-8",
++    no_match_encoding: str | None = "cp1252",
++    empty_input_encoding: str | None = "utf-8",
+     full_ranking: bool = False,
+     input_truncated: bool = False,
+ ) -> list[DetectionResult]:
+@@ -482,8 +487,8 @@ def run_pipeline(  # noqa: PLR0913
+     *,
+     include_encodings: frozenset[str] | None = None,
+     exclude_encodings: frozenset[str] | None = None,
+-    no_match_encoding: str = "cp1252",
+-    empty_input_encoding: str = "utf-8",
++    no_match_encoding: str | None = "cp1252",
++    empty_input_encoding: str | None = "utf-8",
+     full_ranking: bool = False,
+     input_truncated: bool = False,
+ ) -> list[DetectionResult]:
+diff --git a/src/chardet/pipeline/utf1632.py b/src/chardet/pipeline/utf1632.py
+index bd73cc7..d8ce775 100644
+--- a/src/chardet/pipeline/utf1632.py
++++ b/src/chardet/pipeline/utf1632.py
+@@ -256,7 +256,7 @@ def _check_utf16(data: bytes) -> DetectionResult | None:
+ 
+     for encoding, _frac, qualified in sides:
+         try:
+-            text = data[:sample_len].decode(encoding)
++            text = data[: _decode_end(data, sample_len, encoding)].decode(encoding)
+         except UnicodeDecodeError:
+             continue
+         if qualified:
+@@ -296,6 +296,20 @@ def _check_utf16(data: bytes) -> DetectionResult | None:
+     return None
+ 
+ 
++def _decode_end(data: bytes, sample_len: int, encoding: str) -> int:
++    """Where to stop decoding the sample under *encoding*.
++
++    The sample (or the caller's whole input) can end between the two
++    halves of a surrogate pair.  A high surrogate as the last unit is a
++    cut, not corruption: decoding it would fail the correct byte order and
++    hand the answer to the swapped one.  So that unit is left out.
++    """
++    high = data[sample_len - 1] if encoding == "utf-16-le" else data[sample_len - 2]
++    if 0xD8 <= high <= 0xDB:
++        return sample_len - 2
++    return sample_len
++
++
+ def _looks_like_text(text: str) -> bool:
+     """Quick check: is decoded text mostly printable characters."""
+     if not text:
+diff --git a/src/chardet/pipeline/utf8.py b/src/chardet/pipeline/utf8.py
+index 7917c19..ec119ba 100644
+--- a/src/chardet/pipeline/utf8.py
++++ b/src/chardet/pipeline/utf8.py
+@@ -18,6 +18,7 @@ annotations.
+ 
+ import codecs
+ 
++from chardet._utils import utf8_tail_completable
+ from chardet.pipeline import DetectionResult
+ 
+ # Confidence curve parameters for UTF-8 detection.
+@@ -111,7 +112,7 @@ def scan_utf8(data: bytes) -> "tuple[bool, DetectionResult | None]":
+         multibyte_bytes += len(chunk.translate(None, _ASCII_DELETE))
+         try:
+             decoder.decode(chunk, final=False)
+-        except UnicodeError as exc:
++        except UnicodeError:
+             # Only one rejection is tolerated: a final sequence whose
+             # declared length overruns the data (the caller's input is
+             # usually a prefix of a larger whole).  Locate that sequence
+@@ -126,22 +127,34 @@ def scan_utf8(data: bytes) -> "tuple[bool, DetectionResult | None]":
+                 if seq_len and k + seq_len > length:
+                     tail_lead = k
+                     break
+-            err_start = pos - pending_len + getattr(exc, "start", 0)
+-            err_start = min(max(err_start, 0), length - 1)
+-            if tail_lead < 0 or err_start < tail_lead:
++            # Everything before this chunk's pending bytes decoded; the
++            # bytes from there up to the tail must decode on their own.
++            # Re-deciding that with a fresh strict decode keeps the verdict
++            # independent of where the implementation reports the error.
++            # When the tail lies past this chunk, the error is before it.
++            chunk_start = pos - pending_len
++            if tail_lead < 0 or tail_lead > chunk_end:
++                return (False, None)
++            try:
++                codecs.utf_8_decode(data[chunk_start:tail_lead], "strict", True)
++            except UnicodeError:
+                 # The error is a genuine one before the tolerated tail.
+                 return (False, None)
+-            # The old validator stopped at a truncated final sequence
+-            # without examining it, so garbage inside the overrun is
+-            # tolerated too.
++            # The tail itself is tolerated only when a continuation could
++            # still complete it.
++            if not utf8_tail_completable(data[tail_lead:]):
++                return (False, None)
+             tail_start = tail_lead
+             break
+         pending_len = len(decoder.getstate()[0])
+         pos = chunk_end
+     else:
+         # Clean finish: the decoder's buffered bytes are the incomplete
+-        # final sequence, if any.
++        # final sequence, if any.  Whether they could still be completed
++        # is checked here rather than trusted to the decoder.
+         tail_start = length - pending_len
++        if pending_len and not utf8_tail_completable(data[tail_start:]):
++            return (False, None)
+ 
+     # The counts above include the tolerated tail (and, on the error path,
+     # nothing past the erroring chunk — the tolerance condition pins the
+diff --git a/src/chardet/registry.py b/src/chardet/registry.py
+index 1654ed3..0922e03 100644
+--- a/src/chardet/registry.py
++++ b/src/chardet/registry.py
+@@ -1064,9 +1064,9 @@ def _validate_encoding(name: str, param_name: str) -> str:
+     :param name: The encoding name to validate.
+     :param param_name: Parameter name for error messages.
+     :returns: The canonical encoding name.
+-    :raises ValueError: If the encoding name is unknown.
++    :raises ValueError: If the encoding name is unknown or not a string.
+     """
+-    canonical = lookup_encoding(name)
++    canonical = lookup_encoding(name) if isinstance(name, str) else None
+     if canonical is None:
+         msg = f"Unknown encoding {name!r} in {param_name}"
+         raise ValueError(msg)
+@@ -1086,7 +1086,12 @@ def normalize_encodings(
+     """
+     if encodings is None:
+         return None
+-    result = frozenset(_validate_encoding(name, param_name) for name in encodings)
++    try:
++        names = iter(encodings)
++    except TypeError:
++        msg = f"Unknown encoding {encodings!r} in {param_name}"
++        raise ValueError(msg) from None
++    result = frozenset(_validate_encoding(name, param_name) for name in names)
+     if not result:
+         msg = f"{param_name} must not be empty; omit the argument or pass None to disable filtering"
+         raise ValueError(msg)

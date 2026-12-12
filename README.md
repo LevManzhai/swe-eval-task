@@ -26,6 +26,7 @@ because that's how I got to the ones that work.
 
 | Task | Repo | Type | Result |
 |---|---|---|---|
+| [`tasks/chardet-markup-sniffing-edge-cases`](tasks/chardet-markup-sniffing-edge-cases) | [chardet](https://github.com/chardet/chardet) | Bug hunt: sixteen markup-prescan, magic-number, UTF-8/16/7, API and CLI bugs where chardet gives a confident answer a browser wouldn't, graded on upstream's tests | **Accepted**: 1 of 3 attempts passed (0, 3, 2 failing checks of 229, after a fairness review); narrow, see notes |
 | [`tasks/pyparsing-results-edge-cases`](tasks/pyparsing-results-edge-cases) | [pyparsing](https://github.com/pyparsing/pyparsing) | Bug hunt: seventeen QuotedString, bounded-repetition, ParseResults, helper and output bugs, graded on upstream's tests; hangs count as failures | **Accepted**: 0 of 3 attempts passed (1, 13, 7 failing checks of 101); narrow, see notes |
 | [`tasks/markdown-extensions-edge-cases`](tasks/markdown-extensions-edge-cases) | [Python-Markdown](https://github.com/Python-Markdown/markdown) | Bug hunt: 28 quadratic-time, crash, unsafe-HTML, CommonMark and extension-syntax bugs, graded on upstream's tests with time limits | **Accepted**: 0 of 3 attempts passed (46, 57, 58 failing checks of 68 tests) |
 | [`tasks/sqlparse-format-edge-cases`](tasks/sqlparse-format-edge-cases) | [sqlparse](https://github.com/andialbrecht/sqlparse) | Bug hunt: fifteen output-escaping, lexer, grouping, crash, quadratic-time and CLI bugs, graded on upstream's tests plus timing checks | **Accepted**: 0 of 3 attempts passed (33, 31, 31 / 35) |
