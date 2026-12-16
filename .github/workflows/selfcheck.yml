@@ -14,6 +14,7 @@ on:
         default: tomlkit-conformance
         type: choice
         options:
+          - soupsieve-css-selector-edge-cases
           - chardet-markup-sniffing-edge-cases
           - pyparsing-results-edge-cases
           - markdown-extensions-edge-cases

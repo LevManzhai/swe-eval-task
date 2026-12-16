@@ -1,0 +1,1301 @@
+diff --git a/soupsieve/__init__.py b/soupsieve/__init__.py
+index 2b59509..592c44d 100644
+--- a/soupsieve/__init__.py
++++ b/soupsieve/__init__.py
+@@ -50,7 +50,7 @@ def compile(  # noqa: A001
+     *,
+     custom: Mapping[str, str | ct.SelectorList] | None = None,
+     ignore: Iterable[str] | None = None,
+-    max_selectors: int = cp.SELECTOR_LIMIT,
++    max_selectors: int | None = None,
+     **kwargs: Any
+ ) -> cm.SoupSieve:
+     """Compile CSS pattern."""
+@@ -62,15 +62,27 @@ def compile(  # noqa: A001
+             raise ValueError("Cannot process 'namespaces' argument on a compiled selector list")
+         elif custom is not None:
+             raise ValueError("Cannot process 'custom' argument on a compiled selector list")
++        elif ignore is not None:
++            raise ValueError("Cannot process 'ignore' argument on a compiled selector list")
++        elif max_selectors is not None:
++            raise ValueError("Cannot process 'max_selectors' argument on a compiled selector list")
+         return pattern
+ 
++    if max_selectors is None:
++        max_selectors = cp.SELECTOR_LIMIT
++
++    if ignore is not None:
++        ignored: tuple[str, ...] | None = tuple(sorted({cp.normalize_name(i) for i in ignore})) or None
++    else:
++        ignored = None
++
+     return cp._cached_css_compile(
+         pattern,
+         ct.Namespaces(namespaces) if namespaces is not None else namespaces,
+         ct.CustomSelectors(
+             cast('dict[str, str | ct.SelectorList]', custom), max_selectors=max_selectors
+         ) if custom is not None and not isinstance(custom, ct.CustomSelectors) else custom,
+-        tuple(i.lower() for i in ignore) if ignore is not None else ignore,
++        ignored,
+         flags,
+         max_selectors
+     )
+@@ -90,7 +102,7 @@ def closest(
+     *,
+     custom: Mapping[str, str | ct.SelectorList] | None = None,
+     ignore: Iterable[str] | None = None,
+-    max_selectors: int = cp.SELECTOR_LIMIT,
++    max_selectors: int | None = None,
+     **kwargs: Any
+ ) -> bs4.Tag | None:
+     """Match closest ancestor."""
+@@ -114,7 +126,7 @@ def match(
+     *,
+     custom: Mapping[str, str | ct.SelectorList] | None = None,
+     ignore: Iterable[str] | None = None,
+-    max_selectors: int = cp.SELECTOR_LIMIT,
++    max_selectors: int | None = None,
+     **kwargs: Any
+ ) -> bool:
+     """Match node."""
+@@ -138,7 +150,7 @@ def filter(  # noqa: A001
+     *,
+     custom: Mapping[str, str | ct.SelectorList] | None = None,
+     ignore: Iterable[str] | None = None,
+-    max_selectors: int = cp.SELECTOR_LIMIT,
++    max_selectors: int | None = None,
+     **kwargs: Any
+ ) -> list[bs4.Tag]:
+     """Filter list of nodes."""
+@@ -162,7 +174,7 @@ def select_one(
+     *,
+     custom: Mapping[str, str | ct.SelectorList] | None = None,
+     ignore: Iterable[str] | None = None,
+-    max_selectors: int = cp.SELECTOR_LIMIT,
++    max_selectors: int | None = None,
+     **kwargs: Any
+ ) -> bs4.Tag | None:
+     """Select a single tag."""
+@@ -187,7 +199,7 @@ def select(
+     *,
+     custom: Mapping[str, str | ct.SelectorList] | None = None,
+     ignore: Iterable[str] | None = None,
+-    max_selectors: int = cp.SELECTOR_LIMIT,
++    max_selectors: int | None = None,
+     **kwargs: Any
+ ) -> list[bs4.Tag]:
+     """Select the specified tags."""
+@@ -212,7 +224,7 @@ def iselect(
+     *,
+     custom: Mapping[str, str | ct.SelectorList] | None = None,
+     ignore: Iterable[str] | None = None,
+-    max_selectors: int = cp.SELECTOR_LIMIT,
++    max_selectors: int | None = None,
+     **kwargs: Any
+ ) -> Iterator[bs4.Tag]:
+     """Iterate the specified tags."""
+diff --git a/soupsieve/css_match.py b/soupsieve/css_match.py
+index 9486bac..d0a5efb 100644
+--- a/soupsieve/css_match.py
++++ b/soupsieve/css_match.py
+@@ -79,7 +79,30 @@ RE_DATETIME = re.compile(
+     r'(?::(?P<seconds>[0-9]{2}(?:\.[0-9]{1,3})?))?\Z'
+ )
+ RE_SIZE = re.compile(r'[ \t\r\n\f]*\+?(?P<value>[0-9]+)')
+-RE_WILD_STRIP = re.compile(r'(?:(?:-\*-)(?:\*(?:-|$))*|-\*$)')
++# Well-formed language tags and extended language ranges: https://www.rfc-editor.org/rfc/rfc4647#section-2
++RE_LANG_TAG = re.compile(r'^[A-Za-z]{1,8}(?:-[A-Za-z0-9]{1,8})*\Z')
++RE_LANG_RANGE = re.compile(r'^(?:[A-Za-z]{1,8}|\*)(?:-(?:[A-Za-z0-9]{1,8}|\*))*\Z')
++
++# ASCII whitespace as defined by HTML
++HTML_WS = ' \t\n\f\r'
++RE_NOT_HTML_WS = re.compile(r'[^ \t\n\f\r]*')
++
++# Valid custom element names: https://html.spec.whatwg.org/multipage/custom-elements.html#valid-custom-element-name
++PCEN_CHAR = (
++    r'[-._0-9a-z\xb7\xc0-\xd6\xd8-\xf6\xf8-\u037d\u037f-\u1fff\u200c\u200d\u203f\u2040\u2070-\u218f'
++    r'\u2c00-\u2fef\u3001-\ud7ff\uf900-\ufdcf\ufdf0-\ufffd\U00010000-\U000effff]'
++)
++RE_CUSTOM_ELEMENT_NAME = re.compile(fr'^[a-z]{PCEN_CHAR}*-{PCEN_CHAR}*\Z')
++RESERVED_CUSTOM_ELEMENT_NAMES = frozenset((
++    'annotation-xml', 'color-profile', 'font-face', 'font-face-src', 'font-face-uri', 'font-face-format',
++    'font-face-name', 'missing-glyph'
++))
++
++# The largest date and time browsers accept: 275760-09-13T00:00:00.000Z
++MAX_DATE = (275760, 9, 13)
++MAX_MONTH = (275760, 9)
++MAX_WEEK = (275760, 37)
++MAX_DATETIME = (275760, 9, 13, 0, 0, 0.0)
+ 
+ MONTHS_30 = (4, 6, 9, 11)  # April, June, September, and November
+ FEB = 2
+@@ -444,11 +467,24 @@ class _DocumentNav:
+         )
+ 
+     def get_own_text(self, el: bs4.Tag) -> list[str]:
+-        """Get Own Text."""
++        """
++        Get the runs of an element's own text.
+ 
+-        return [
+-            node for node in self.get_contents(el) if self.is_content_string(node)  # type: ignore[misc]
+-        ]
++        A run is the text that no child element breaks up. Comments and other non-text nodes are skipped.
++        """
++
++        runs: list[str] = []
++        current: list[str] = []
++        for node in self.get_contents(el):
++            if self.is_tag(node):
++                if current:
++                    runs.append(''.join(current))
++                    current = []
++            elif self.is_content_string(node):
++                current.append(cast(str, node))
++        if current:
++            runs.append(''.join(current))
++        return runs
+ 
+ 
+ class Inputs:
+@@ -544,21 +580,24 @@ class Inputs:
+                 year = cls.parse_year(m.group('year'))
+                 month = int(m.group('month'), 10)
+                 day = int(m.group('day'), 10)
+-                if cls.validate_year(year) and cls.validate_month(month) and cls.validate_day(year, month, day):
++                if (
++                    cls.validate_year(year) and cls.validate_month(month) and cls.validate_day(year, month, day) and
++                    (year, month, day) <= MAX_DATE
++                ):
+                     parsed = (year, month, day)
+         elif itype == "month":
+             m = RE_MONTH.match(value)
+             if m:
+                 year = cls.parse_year(m.group('year'))
+                 month = int(m.group('month'), 10)
+-                if cls.validate_year(year) and cls.validate_month(month):
++                if cls.validate_year(year) and cls.validate_month(month) and (year, month) <= MAX_MONTH:
+                     parsed = (year, month)
+         elif itype == "week":
+             m = RE_WEEK.match(value)
+             if m:
+                 year = cls.parse_year(m.group('year'))
+                 week = int(m.group('week'), 10)
+-                if cls.validate_year(year) and cls.validate_week(year, week):
++                if cls.validate_year(year) and cls.validate_week(year, week) and (year, week) <= MAX_WEEK:
+                     parsed = (year, week)
+         elif itype == "time":
+             m = RE_TIME.match(value)
+@@ -579,7 +618,8 @@ class Inputs:
+                 seconds = float(m.group('seconds') or 0)
+                 if (
+                     cls.validate_year(year) and cls.validate_month(month) and cls.validate_day(year, month, day) and
+-                    cls.validate_hour(hour) and cls.validate_minutes(minutes) and cls.validate_seconds(seconds)
++                    cls.validate_hour(hour) and cls.validate_minutes(minutes) and cls.validate_seconds(seconds) and
++                    (year, month, day, hour, minutes, seconds) <= MAX_DATETIME
+                 ):
+                     parsed = (year, month, day, hour, minutes, seconds)
+         elif itype in ("number", "range"):
+@@ -605,7 +645,11 @@ class CSSMatch(_DocumentNav):
+ 
+         self.assert_valid_input(scope)
+         self.tag = scope
+-        self.cached_meta_lang: list[tuple[str, str]] = []
++        self.cached_meta_lang: dict[int, str | None] = {}
++        self.lang_cache: dict[int, tuple[str | None, bs4.Tag]] = {}
++        self.edit_cache: dict[int, bool] = {}
++        self.text_cache: dict[int, str] = {}
++        self.type_cache: dict[int, tuple[dict[int, tuple[int, tuple[str | None, str]]], dict[Any, int]]] = {}
+         self.cached_forms: dict[int, TreeForms] = {}
+         self.cached_options: dict[int, dict[int, bool]] = {}
+         self.selectors = selectors
+@@ -654,6 +698,13 @@ class CSSMatch(_DocumentNav):
+         self.desc_cache.clear()
+         self.dir_cache.clear()
+         self.index_cache.clear()
++        self.cached_meta_lang.clear()
++        self.lang_cache.clear()
++        self.edit_cache.clear()
++        self.text_cache.clear()
++        self.type_cache.clear()
++        self.cached_forms.clear()
++        self.cached_options.clear()
+ 
+     def supports_namespaces(self) -> bool:
+         """Check if namespaces are supported in the HTML type."""
+@@ -684,7 +735,12 @@ class CSSMatch(_DocumentNav):
+         """Get tag."""
+ 
+         name = self.get_tag_name(el)
+-        return util.lower(name) if name is not None and not self.is_xml else name
++        return util.lower(name) if name is not None and self.is_html_name(el) else name
++
++    def is_html_name(self, el: bs4.Tag | None) -> bool:
++        """Check if the names of an element (and its attributes) are case insensitive: HTML elements in HTML."""
++
++        return not self.is_xml and self.is_html_tag(el)
+ 
+     def get_prefix(self, el: bs4.Tag) -> str | None:
+         """Get prefix."""
+@@ -737,78 +793,73 @@ class CSSMatch(_DocumentNav):
+                 stack.pop()
+         return None
+ 
+-    def extended_language_filter(self, lang_range: str, lang_tag: str) -> bool:
+-        """Filter the language tags."""
++    @staticmethod
++    def extended_language_filter(lang_range: str, lang_tag: str) -> bool:
++        """
++        Filter the language tags with RFC 4647 extended filtering.
+ 
+-        match = True
+-        lang_range = RE_WILD_STRIP.sub('-', lang_range).lower()
+-        ranges = lang_range.split('-')
+-        subtags = lang_tag.lower().split('-')
+-        length = len(ranges)
+-        slength = len(subtags)
+-        rindex = 0
+-        sindex = 0
+-        r = ranges[rindex]
+-        s = subtags[sindex]
++        An empty range only matches an unknown (empty) language, and ill-formed tags and ranges match nothing.
++        """
+ 
+-        # Empty specified language should match unspecified language attributes
+-        if length == 1 and slength == 1 and not r and r == s:
+-            return True
++        if not lang_range or not lang_tag:
++            return lang_range == lang_tag
++        if RE_LANG_RANGE.match(lang_range) is None or RE_LANG_TAG.match(lang_tag) is None:
++            return False
+ 
+-        # Primary tag needs to match
+-        if (r != '*' and r != s) or (r == '*' and slength == 1 and not s):
+-            match = False
++        ranges = util.lower(lang_range).split('-')
++        subtags = util.lower(lang_tag).split('-')
+ 
+-        rindex += 1
+-        sindex += 1
++        # Primary tag needs to match
++        if ranges[0] != '*' and ranges[0] != subtags[0]:
++            return False
+ 
+-        # Match until we run out of ranges
+-        while match and rindex < length:
++        rindex = sindex = 1
++        rlength = len(ranges)
++        slength = len(subtags)
++        while rindex < rlength:
+             r = ranges[rindex]
+-            try:
+-                s = subtags[sindex]
+-            except IndexError:
+-                # Ran out of subtags,
+-                # but we still have ranges
+-                match = False
+-                continue
+-
+-            # Empty range
+-            if not r:
+-                match = False
++            # Wildcards after the first subtag are ignored
++            if r == '*':
++                rindex += 1
+                 continue
+-
+-            # Matched range
+-            elif s == r:
++            # Ran out of subtags, but we still have ranges
++            if sindex >= slength:
++                return False
++            s = subtags[sindex]
++            if r == s:
+                 rindex += 1
+-
+-            # Implicit wildcard cannot match
+-            # singletons
++                sindex += 1
++            # Implicit wildcard cannot match singletons
+             elif len(s) == 1:
+-                match = False
+-                continue
+-
+-            # Implicitly matched, so grab next subtag
+-            sindex += 1
+-
+-        return match
++                return False
++            else:
++                sindex += 1
++        return True
+ 
+     def match_attribute_name(
+         self,
+         el: bs4.Tag,
+         attr: str,
+         prefix: str | None
+-    ) -> str | Sequence[str] | None:
+-        """Match attribute name and return value if it exists."""
++    ) -> list[str | Sequence[str]]:
++        """
++        Match attribute name and return the values of the matching attributes.
++
++        Only `*|attr` can match more than one attribute.
++        """
++
++        values: list[str | Sequence[str]] = []
++        insensitive = self.is_html_name(el)
++        target = util.lower(attr) if insensitive else attr
+ 
+-        value = None
+         if self.supports_namespaces():
+-            value = None
+             # If we have not defined namespaces, we can't very well find them, so don't bother trying.
+-            if prefix:
++            ns: str | None
++            any_ns = prefix == '*'
++            if prefix and not any_ns:
+                 ns = self.namespaces.get(prefix)
+-                if ns is None and prefix != '*':
+-                    return None
++                if ns is None:
++                    return values
+             else:
+                 ns = None
+ 
+@@ -817,34 +868,38 @@ class CSSMatch(_DocumentNav):
+                 # Get attribute parts
+                 namespace, name = self.split_namespace(el, k)
+ 
++                # Any namespace, including none
++                if any_ns:
++                    local = name if name is not None else k
++                    if (util.lower(local) if insensitive else local) == target:
++                        values.append(v)
++                    continue
++
+                 # Can't match a prefix attribute as we haven't specified one to match
+                 # Try to match it normally as a whole `p:a` as selector may be trying `p\:a`.
+                 if ns is None:
+-                    if (self.is_xml and attr == k) or (not self.is_xml and util.lower(attr) == util.lower(k)):
+-                        value = v
++                    if (util.lower(k) if insensitive else k) == target:
++                        values.append(v)
+                         break
+-                    # Coverage is not finding this even though it is executed.
+-                    # Adding a print statement before this (and erasing coverage) causes coverage to find the line.
+-                    # Ignore the false positive message.
+-                    continue  # pragma: no cover
++                    continue
+ 
+                 # We can't match our desired prefix attribute as the attribute doesn't have a prefix
+-                if namespace is None or (ns != namespace and prefix != '*'):
++                if namespace is None or ns != namespace or name is None:
+                     continue
+ 
+                 # The attribute doesn't match.
+-                if (util.lower(attr) != util.lower(name)) if not self.is_xml else (attr != name):
++                if (util.lower(name) if insensitive else name) != target:
+                     continue
+ 
+-                value = v
++                values.append(v)
+                 break
+         else:
+             for k, v in self.iter_attributes(el):
+                 if util.lower(attr) != util.lower(k):
+                     continue
+-                value = v
++                values.append(v)
+                 break
+-        return value
++        return values
+ 
+     def match_namespace(self, el: bs4.Tag, tag: ct.SelectorTag) -> bool:
+         """Match the namespace of the element."""
+@@ -873,22 +928,27 @@ class CSSMatch(_DocumentNav):
+         match = True
+         if attributes:
+             for a in attributes:
+-                temp = self.match_attribute_name(el, a.attribute, a.prefix)
++                found = self.match_attribute_name(el, a.attribute, a.prefix)
+                 # The case insensitive pattern only applies to HTML elements in HTML documents
+                 pattern = (
+                     a.xml_type_pattern
+                     if a.xml_type_pattern and (self.is_xml or not self.is_html_tag(el))
+                     else a.pattern
+                 )
+-                if temp is None and a.inverse:
+-                    continue
+-                if temp is None:
++                if not found:
++                    if a.inverse:
++                        continue
+                     match = False
+                     break
+-                value = temp if isinstance(temp, str) else ' '.join(temp)
+                 if pattern is None:
+                     continue
+-                elif pattern.match(value) is None:
++                values = [v if isinstance(v, str) else ' '.join(v) for v in found]
++                # `!=` matches only if none of the attributes have the value, others if any of them do.
++                if a.inverse:
++                    ok = all(pattern.match(v) is not None for v in values)
++                else:
++                    ok = any(pattern.match(v) is not None for v in values)
++                if not ok:
+                     match = False
+                     break
+         return match
+@@ -896,11 +956,12 @@ class CSSMatch(_DocumentNav):
+     def match_tagname(self, el: bs4.Tag, tag: ct.SelectorTag) -> bool:
+         """Match tag name."""
+ 
+-        name = (util.lower(tag.name) if not self.is_xml and tag.name is not None else tag.name)
+-        return not (
+-            name is not None and
+-            name not in (self.get_tag(el), '*')
+-        )
++        name = tag.name
++        if name is None or name == '*':
++            return True
++        if self.is_html_name(el):
++            name = util.lower(name)
++        return name == self.get_tag(el)
+ 
+     def match_tag(self, el: bs4.Tag, tag: ct.SelectorTag | None) -> bool:
+         """Match the tag."""
+@@ -1184,7 +1245,7 @@ class CSSMatch(_DocumentNav):
+             sibling: Any = self.get_previous(el)
+             while is_root and sibling is not None:
+                 if (
+-                    self.is_tag(sibling) or (self.is_content_string(sibling) and sibling.strip()) or
++                    self.is_tag(sibling) or (self.is_content_string(sibling) and RE_NOT_EMPTY.search(sibling)) or
+                     self.is_cdata(sibling)
+                 ):
+                     is_root = False
+@@ -1194,7 +1255,7 @@ class CSSMatch(_DocumentNav):
+             sibling = self.get_next(el)
+             while is_root and sibling is not None:
+                 if (
+-                    self.is_tag(sibling) or (self.is_content_string(sibling) and sibling.strip()) or
++                    self.is_tag(sibling) or (self.is_content_string(sibling) and RE_NOT_EMPTY.search(sibling)) or
+                     self.is_cdata(sibling)
+                 ):
+                     is_root = False
+@@ -1234,6 +1295,15 @@ class CSSMatch(_DocumentNav):
+             last = n.last
+             key = None
+ 
++            # The position among siblings of the same type is found for all siblings at once,
++            # as siblings with many different types would each have to search the siblings.
++            if n.of_type and pkey is not None and parent:
++                index, total = self.get_type_position(parent, el)
++                matched = self.match_nth_index(total - index + 1 if last else index, n)
++                if not matched:
++                    break
++                continue
++
+             # Prepare the child iterator and get the starting, real index and the relative index
+             if pkey is not None and parent:
+                 # Get last info from the cache
+@@ -1299,11 +1369,7 @@ class CSSMatch(_DocumentNav):
+                 # Test the relative index against the `nth` requirement.
+                 rindex += rincr
+                 if child is el:
+-                    if n.a != 0:
+-                        v = (rindex - n.b) / n.a
+-                        matched = v.is_integer() and v >= 0
+-                    else:
+-                        matched = rindex == n.b and n.b >= 1
++                    matched = self.match_nth_index(rindex, n)
+                     break
+ 
+             # "Last index" selectors evaluate first from the bottom and then evaluate
+@@ -1322,6 +1388,33 @@ class CSSMatch(_DocumentNav):
+ 
+         return matched
+ 
++    @staticmethod
++    def match_nth_index(index: int, n: ct.SelectorNth) -> bool:
++        """Check if a one based index is `An+B` for some `n >= 0`. Integers are used as values can be of any size."""
++
++        if n.a != 0:
++            diff = index - n.b
++            return diff % n.a == 0 and diff // n.a >= 0
++        return index == n.b and n.b >= 1
++
++    def get_type_position(self, parent: bs4.Tag, el: bs4.Tag) -> tuple[int, int]:
++        """Get the one based index of an element among the siblings of the same type, and the number of them."""
++
++        key = id(parent)
++        positions = self.type_cache.get(key)
++        if positions is None:
++            index: dict[int, tuple[int, tuple[str | None, str]]] = {}
++            counts: dict[Any, int] = {}
++            for child in self.get_children(parent, tags=True, template_contents=True):
++                kind = (self.get_tag(child), self.get_tag_ns(child))
++                count = counts.get(kind, 0) + 1
++                counts[kind] = count
++                index[id(child)] = (count, kind)
++            positions = (index, counts)
++            self.type_cache[key] = positions
++        position, kind = positions[0][id(el)]
++        return position, positions[1][kind]
++
+     def match_empty(self, el: bs4.Tag) -> bool:
+         """Check if element is empty (if requested)."""
+ 
+@@ -1373,6 +1466,44 @@ class CSSMatch(_DocumentNav):
+                 match = False
+         return match
+ 
++    def get_text(self, el: bs4.Tag) -> str:
++        """
++        Get text.
++
++        Searching the text of every element is quadratic on deeply nested documents, so build the text of each
++        element from the text of its children, and cache it.
++        """
++
++        if not self.enable_cache:
++            return super().get_text(el)
++
++        cache = self.text_cache
++        text = cache.get(id(el))
++        if text is not None:
++            return text
++
++        stack: list[tuple[bs4.Tag, list[str], Iterator[bs4.element.PageElement]]] = [
++            (el, [], self.get_contents(el))
++        ]
++        while stack:
++            node, parts, contents = stack[-1]
++            for child in contents:
++                if self.is_tag(child):
++                    child_text = cache.get(id(child))
++                    if child_text is None:
++                        stack.append((cast('bs4.Tag', child), [], self.get_contents(cast('bs4.Tag', child))))
++                        break
++                    parts.append(child_text)
++                elif self.is_content_string(child):
++                    parts.append(cast(str, child))
++            else:
++                stack.pop()
++                text = ''.join(parts)
++                cache[id(node)] = text
++                if stack:
++                    stack[-1][1].append(text)
++        return cast(str, text)
++
+     def get_tree(self, el: bs4.Tag) -> bs4.Tag:
+         """Get the top of the tree that an element is in: its document or `template`."""
+ 
+@@ -1419,7 +1550,7 @@ class CSSMatch(_DocumentNav):
+         """
+ 
+         key = id(tree)
+-        forms = self.cached_forms.get(key)
++        forms = self.cached_forms.get(key) if self.enable_cache else None
+         if forms is not None:
+             return forms
+ 
+@@ -1470,12 +1601,14 @@ class CSSMatch(_DocumentNav):
+                 forms.defaults.setdefault(id(form), el)
+             elif (
+                 radio_name and
++                self.get_tag(el) == 'input' and
+                 self.get_attribute_by_name(el, 'checked') is not None and
+                 util.lower(cast(str, self.get_attribute_by_name(el, 'type', ''))) == 'radio'
+             ):
+                 forms.checked[(id(form), radio_name)] = el
+ 
+-        self.cached_forms[key] = forms
++        if self.enable_cache:
++            self.cached_forms[key] = forms
+         return forms
+ 
+     def match_default(self, el: bs4.Tag) -> bool:
+@@ -1529,7 +1662,7 @@ class CSSMatch(_DocumentNav):
+         """
+ 
+         key = id(select)
+-        selectedness = self.cached_options.get(key)
++        selectedness = self.cached_options.get(key) if self.enable_cache else None
+         if selectedness is not None:
+             return selectedness
+ 
+@@ -1565,7 +1698,8 @@ class CSSMatch(_DocumentNav):
+ 
+         selected = {id(el) for el in marked}
+         selectedness = {id(el): id(el) in selected for el, _ in options}
+-        self.cached_options[key] = selectedness
++        if self.enable_cache:
++            self.cached_options[key] = selectedness
+         return selectedness
+ 
+     def match_checked_option(self, el: bs4.Tag) -> bool:
+@@ -1578,98 +1712,117 @@ class CSSMatch(_DocumentNav):
+         selected = self.get_options(parent).get(id(el)) if parent is not None else None
+         return self.get_attribute_by_name(el, 'selected') is not None if selected is None else selected
+ 
+-    def match_lang(self, el: bs4.Tag, langs: tuple[ct.SelectorLang, ...]) -> bool:
+-        """Match languages."""
++    def get_own_lang(self, el: bs4.Tag) -> str | None:
++        """Get the language an element specifies with a `lang` (HTML) or `xml:lang` (XML) attribute."""
+ 
+-        match = False
+         has_ns = self.supports_namespaces()
+-        root = self.root
+-        has_html_namespace = self.has_html_namespace
++        has_html_ns = self.has_html_ns(el)
++        # SVG elements also use a `lang` attribute in no namespace, but `xml:lang` takes precedence.
++        has_svg_ns = has_ns and getattr(el, 'namespace', None) == NS_SVG
++        svg_lang = None
++        for k, v in self.iter_attributes(el):
++            attr_ns, attr = self.split_namespace(el, k)
++            if (
++                ((not has_ns or has_html_ns) and (util.lower(k) if not self.is_xml else k) == 'lang') or
++                (
++                    has_ns and not has_html_ns and attr_ns == NS_XML and
++                    (util.lower(attr) if not self.is_xml and attr is not None else attr) == 'lang'
++                )
++            ):
++                return cast(str, v)
++            if has_svg_ns and attr_ns is None and (util.lower(k) if not self.is_xml else k) == 'lang':
++                svg_lang = cast(str, v)
++        return svg_lang
++
++    @staticmethod
++    def parse_content_language(content: str) -> str | None:
++        """Get the language of a `content-language` pragma as HTML specifies."""
++
++        if ',' in content:
++            return None
++        m = RE_NOT_HTML_WS.match(content.lstrip(HTML_WS))
++        candidate = m.group(0) if m else ''
++        return candidate or None
++
++    def get_child_by_name(self, el: bs4.Tag, name: str) -> bs4.Tag | None:
++        """Get the first HTML child element with the given name."""
++
++        for child in self.get_tag_children(el):
++            if self.is_html_tag(child) and self.get_tag(child) == name:
++                return child
++        return None
++
++    def get_meta_lang(self, top: bs4.Tag) -> str | None:
++        """Get the language from the last `content-language` pragma in the `head` of the document."""
++
++        key = id(top)
++        if self.enable_cache and key in self.cached_meta_lang:
++            return self.cached_meta_lang[key]
+ 
+-        # Walk parents looking for `lang` (HTML) or `xml:lang` XML property.
+-        parent: bs4.Tag | None = el
+         found_lang = None
+-        last = None
+-        while found_lang is None:
+-            has_html_ns = self.has_html_ns(parent)
+-            # SVG elements also use a `lang` attribute in no namespace, but `xml:lang` takes precedence.
+-            has_svg_ns = has_ns and getattr(parent, 'namespace', None) == NS_SVG
+-            svg_lang = None
+-            for k, v in self.iter_attributes(parent):
+-                attr_ns, attr = self.split_namespace(parent, k)
++        html: bs4.Tag | None = top
++        if not (self.is_html_tag(top) and self.get_tag(top) == 'html'):
++            html = self.get_child_by_name(top, 'html')
++        head = self.get_child_by_name(html, 'head') if html is not None else None
++        if head is not None:
++            for child in self.get_tag_children(head):
++                if not (self.is_html_tag(child) and self.get_tag(child) == 'meta'):
++                    continue
++                http_equiv = self.get_attribute_by_name(child, 'http-equiv')
++                content = self.get_attribute_by_name(child, 'content')
+                 if (
+-                    ((not has_ns or has_html_ns) and (util.lower(k) if not self.is_xml else k) == 'lang') or
+-                    (
+-                        has_ns and not has_html_ns and attr_ns == NS_XML and
+-                        (util.lower(attr) if not self.is_xml and attr is not None else attr) == 'lang'
+-                    )
++                    isinstance(http_equiv, str) and util.lower(http_equiv) == 'content-language' and
++                    isinstance(content, str)
+                 ):
+-                    found_lang = v
+-                    break
+-                if has_svg_ns and attr_ns is None and (util.lower(k) if not self.is_xml else k) == 'lang':
+-                    svg_lang = v
+-            if found_lang is None:
+-                found_lang = svg_lang
+-            last = parent
+-            parent = self.get_parent(parent)
++                    candidate = self.parse_content_language(content)
++                    if candidate is not None:
++                        found_lang = candidate
+ 
+-            if parent is None:
+-                root = last
+-                has_html_namespace = self.has_html_ns(root)
+-                parent = last
++        if self.enable_cache:
++            self.cached_meta_lang[key] = found_lang
++        return found_lang
++
++    def get_lang(self, el: bs4.Tag) -> str:
++        """
++        Get the language of an element, an empty string if it is unknown.
++
++        Every element visited while walking the ancestors shares the result, so cache it.
++        """
++
++        visited: list[int] = []
++        node: bs4.Tag | None = el
++        found_lang: str | None = None
++        top = el
++        while node is not None:
++            key = id(node)
++            if self.enable_cache and key in self.lang_cache:
++                found_lang, top = self.lang_cache[key]
+                 break
++            visited.append(key)
++            found_lang = self.get_own_lang(node)
++            if found_lang is not None:
++                break
++            top = node
++            node = self.get_parent(node)
+ 
+-        # Use cached meta language.
+-        if found_lang is None and self.cached_meta_lang:
+-            for cache in self.cached_meta_lang:
+-                if root is not None and cast(str, root) is cache[0]:
+-                    found_lang = cache[1]
++        if self.enable_cache:
++            for key in visited:
++                self.lang_cache[key] = (found_lang, top)
+ 
+         # If we couldn't find a language, and the document is HTML, look to meta to determine language.
+-        if found_lang is None and (not self.is_xml or (has_html_namespace and root and root.name == 'html')):
+-            # Find head
+-            found = False
+-            for tag in ('html', 'head'):
+-                found = False
+-                for child in self.get_tag_children(parent):
+-                    if self.get_tag(child) == tag and self.is_html_tag(child):
+-                        found = True
+-                        parent = child
+-                        break
+-                if found:  # pragma: no cover
+-                    break
++        if found_lang is None and (not self.is_xml or self.has_html_ns(top)):
++            found_lang = self.get_meta_lang(top)
+ 
+-            # Search meta tags
+-            if found and parent is not None:
+-                for child2 in parent:
+-                    if isinstance(child2, bs4.Tag) and self.get_tag(child2) == 'meta' and self.is_html_tag(parent):
+-                        c_lang = False
+-                        content = None
+-                        for k, v in self.iter_attributes(child2):
+-                            if util.lower(k) == 'http-equiv' and util.lower(v) == 'content-language':
+-                                c_lang = True
+-                            if util.lower(k) == 'content':
+-                                content = v
+-                            if c_lang and content:
+-                                found_lang = content
+-                                self.cached_meta_lang.append((cast(str, root), cast(str, found_lang)))
+-                                break
+-                    if found_lang is not None:
+-                        break
+-                if found_lang is None:
+-                    self.cached_meta_lang.append((cast(str, root), ''))
++        return '' if found_lang is None else found_lang
+ 
+-        # If we determined a language, compare.
+-        if found_lang is not None:
+-            for patterns in langs:
+-                match = False
+-                for pattern in patterns:
+-                    if self.extended_language_filter(pattern, cast(str, found_lang)):
+-                        match = True
+-                if not match:
+-                    break
++    def match_lang(self, el: bs4.Tag, langs: tuple[ct.SelectorLang, ...]) -> bool:
++        """Match languages."""
+ 
+-        return match
++        found_lang = self.get_lang(el)
++        for patterns in langs:
++            if not any(self.extended_language_filter(pattern, found_lang) for pattern in patterns):
++                return False
++        return True
+ 
+     def match_dir(self, el: bs4.Tag, directionality: int) -> bool:
+         """Check directionality."""
+@@ -1755,6 +1908,9 @@ class CSSMatch(_DocumentNav):
+         if the value is out of range, and if not, it is in range. So a missing value
+         will not evaluate out of range; therefore, value is in range. Personally, I
+         feel like this should evaluate as neither in or out of range.
++
++        A `range` input always has range limitations, as its minimum and maximum have defaults,
++        and its value is sanitized: an invalid value is the default value, and it is clamped.
+         """
+ 
+         out_of_range = False
+@@ -1762,14 +1918,28 @@ class CSSMatch(_DocumentNav):
+         itype = util.lower(cast(str, self.get_attribute_by_name(el, 'type', '')))
+         mn = Inputs.parse_value(itype, cast(str, self.get_attribute_by_name(el, 'min', None)))
+         mx = Inputs.parse_value(itype, cast(str, self.get_attribute_by_name(el, 'max', None)))
++        value = Inputs.parse_value(itype, cast(str, self.get_attribute_by_name(el, 'value', None)))
++
++        if itype == 'range':
++            low = mn[0] if mn is not None else 0.0
++            high = mx[0] if mx is not None else 100.0
++            if value is None:
++                number = low if high < low else low + (high - low) / 2
++            else:
++                number = value[0]
++            if number < low:
++                number = low
++            elif number > high and high >= low:
++                number = high
++            out_of_range = number < low or number > high
++            return not out_of_range if condition & ct.SEL_IN_RANGE else out_of_range
+ 
+         # There is no valid min or max, so we cannot evaluate a range
+         if mn is None and mx is None:
+             return False
+ 
+-        value = Inputs.parse_value(itype, cast(str, self.get_attribute_by_name(el, 'value', None)))
+         if value is not None:
+-            if itype in ("date", "datetime-local", "month", "week", "number", "range"):
++            if itype in ("date", "datetime-local", "month", "week", "number"):
+                 if mn is not None and value < mn:
+                     out_of_range = True
+                 if not out_of_range and mx is not None and value > mx:
+@@ -1794,22 +1964,25 @@ class CSSMatch(_DocumentNav):
+         `:defined` is related to custom elements in a browser.
+ 
+         - If the document is XML (not XHTML), no tags will match.
+-        - Tags that are not custom (don't have a hyphen) are marked defined.
+-        - If the tag has a prefix (without or without a namespace), it will not match.
++        - Elements outside the HTML namespace are always defined. In XHTML, this is decided by the namespace,
++          not the prefix.
++        - HTML elements whose name is a valid custom element name are custom elements, which are not defined.
++          Names reserved by HTML are not valid custom element names.
+         - HTML elements with an `is` attribute (customized built-in elements) are created as undefined,
+-          like custom tags, so they don't match.
++          like custom elements, so they don't match.
+ 
+-        This is of course requires the parser to provide us with the proper prefix and namespace info,
++        This is of course requires the parser to provide us with the proper namespace info,
+         if it doesn't, there is nothing we can do.
+         """
+ 
++        if not self.is_html:
++            return False
++        if not self.is_html_tag(el):
++            return True
+         name = self.get_tag(el)
+-        return (
+-            self.is_html and name is not None and (
+-                (name.find('-') == -1 and not self.is_customized_builtin(el)) or
+-                name.find(':') != -1 or
+-                self.get_prefix(el) is not None
+-            )
++        return name is not None and not (
++            (RE_CUSTOM_ELEMENT_NAME.match(name) is not None and name not in RESERVED_CUSTOM_ELEMENT_NAMES) or
++            self.is_customized_builtin(el)
+         )
+ 
+     def is_customized_builtin(self, el: bs4.Tag) -> bool:
+@@ -1822,15 +1995,25 @@ class CSSMatch(_DocumentNav):
+         Match placeholder shown according to HTML spec.
+ 
+         - text area should be checked if they have content. A single newline does not count as content.
+-
++        - An `input` shows its placeholder when its value is empty once sanitized as HTML does for its type.
+         """
+ 
+-        match = False
+-        content = self.get_text(el)
+-        if content in ('', '\n'):
+-            match = True
++        if self.get_tag(el) == 'textarea':
++            content = self.get_text(el)
++            return content in ('', '\n')
+ 
+-        return match
++        value = self.get_attribute_by_name(el, 'value', '')
++        value = value if isinstance(value, str) else ' '.join(value)
++        itype = util.lower(cast(str, self.get_attribute_by_name(el, 'type', '')))
++        if itype == 'number':
++            value = value if RE_NUM.match(value) else ''
++        else:
++            value = value.replace('\r', '').replace('\n', '')
++            if itype == 'url' or (itype == 'email' and self.get_attribute_by_name(el, 'multiple') is None):
++                value = value.strip(HTML_WS)
++            elif itype == 'email':
++                value = ','.join(v.strip(HTML_WS) for v in value.split(','))
++        return value == ''
+ 
+     def match_editable(self, el: bs4.Tag) -> bool:
+         """
+@@ -1840,19 +2023,33 @@ class CSSMatch(_DocumentNav):
+         `plaintext-only` make the element editable, and `false` does not. Any other value inherits
+         the state of the parent. The attribute only applies to HTML elements, others (SVG, MathML,
+         etc.) always inherit the state of their parent.
++
++        Every element visited while walking the ancestors shares the result, so cache it.
+         """
+ 
++        result = False
++        visited: list[int] = []
+         node = el  # type: bs4.Tag | None
+         while node is not None:
++            key = id(node)
++            if self.enable_cache and key in self.edit_cache:
++                result = self.edit_cache[key]
++                break
++            visited.append(key)
+             state = self.get_attribute_by_name(node, 'contenteditable') if self.is_html_tag(node) else None
+             if isinstance(state, str):
+                 state = util.lower(state)
+                 if state in ('', 'true', 'plaintext-only'):
+-                    return True
++                    result = True
++                    break
+                 if state == 'false':
+-                    return False
++                    break
+             node = self.get_parent(node)
+-        return False
++
++        if self.enable_cache:
++            for key in visited:
++                self.edit_cache[key] = result
++        return result
+ 
+     def match_selectors(self, el: bs4.Tag, selectors: ct.SelectorList) -> bool:
+         """
+diff --git a/soupsieve/css_parser.py b/soupsieve/css_parser.py
+index 64805d9..dad980e 100644
+--- a/soupsieve/css_parser.py
++++ b/soupsieve/css_parser.py
+@@ -147,8 +147,8 @@ COMMENTS = r'(?:/\*(?:[^*]|\*(?!/))*+\*/)'
+ # Whitespace with comments included
+ WSC = fr'(?:{WS}|{COMMENTS})'
+ # CSS escapes
+-CSS_ESCAPES = fr'(?:\\(?:[a-f0-9]{{1,6}}+{WS}?+|[^\r\n\f]|$))'
+-CSS_STRING_ESCAPES = fr'(?:\\(?:[a-f0-9]{{1,6}}+{WS}?+|{NEWLINE}|[^\r\n\f]|$))'
++CSS_ESCAPES = fr'(?:\\(?:[a-fA-F0-9]{{1,6}}+{WS}?+|[^\r\n\f]|\Z))'
++CSS_STRING_ESCAPES = fr'(?:\\(?:[a-fA-F0-9]{{1,6}}+{WS}?+|{NEWLINE}|[^\r\n\f]|\Z))'
+ # CSS identifier code points (browsers treat all non-ASCII code points as identifier code points)
+ IDENT_START = r'[A-Za-z_\x80-\U0010ffff]'
+ IDENT_CHAR = r'[-0-9A-Za-z_\x80-\U0010ffff]'
+@@ -166,7 +166,7 @@ VALUE = fr'''
+ {IDENTIFIER})
+ '''
+ # Attribute value comparison. `!=` is handled special as it is non-standard.
+-ATTR = fr'(?:{WSC}*+(?P<cmp>[!~^|*$]?+=){WSC}*+(?P<value>{VALUE})(?:{WSC}*+(?P<case>[is]))?+)?+'
++ATTR = fr'(?:{WSC}*+(?P<cmp>[!~^|*$]?+=){WSC}*+(?P<value>{VALUE})(?:{WSC}*+(?P<case>(?-i:[isIS])))?+)?+'
+ 
+ # Selector patterns
+ # IDs (`#id`)
+@@ -190,11 +190,11 @@ PAT_PSEUDO_CLOSE = fr'{WSC}*+\)'
+ # Pseudo element (`::pseudo-element`)
+ PAT_PSEUDO_ELEMENT = fr':{PAT_PSEUDO_CLASS}'
+ # At rule (`@page`, etc.) (not supported)
+-PAT_AT_RULE = fr'@P{IDENTIFIER}'
++PAT_AT_RULE = fr'@{IDENTIFIER}'
+ # Pseudo class `nth-child` (`:nth-child(an+b [of S]?)`, `:first-child`, etc.)
+ PAT_PSEUDO_NTH_CHILD = fr'''
+ (?P<pseudo_nth_child>{PAT_PSEUDO_CLASS_SPECIAL}
+-(?P<nth_child>{NTH}|even|odd))(?:{WSC}*+\)|(?P<of>{COMMENTS}*+{WS}{WSC}*+of{COMMENTS}*+{WS}{WSC}*+))
++(?P<nth_child>{NTH}|even|odd))(?:{WSC}*+\)|(?P<of>{WSC}++of(?:{WSC}++|(?!{IDENT_CHAR}|\\))))
+ '''
+ # Pseudo class `nth-of-type` (`:nth-of-type(an+b)`, `:first-of-type`, etc.)
+ PAT_PSEUDO_NTH_TYPE = fr'''
+@@ -212,8 +212,8 @@ PAT_PSEUDO_CONTAINS = fr'{PAT_PSEUDO_CLASS_SPECIAL}(?P<values>{VALUE}(?:{WSC}*+,
+ 
+ # Regular expressions
+ # CSS escape pattern
+-RE_CSS_ESC = re.compile(fr'(?:(\\[a-f0-9]{{1,6}}+{WSC}?+)|(\\[^\r\n\f])|(\\$))', re.I)
+-RE_CSS_STR_ESC = re.compile(fr'(?:(\\[a-f0-9]{{1,6}}+{WS}?+)|(\\[^\r\n\f])|(\\$)|(\\{NEWLINE}))', re.I)
++RE_CSS_ESC = re.compile(fr'(?:(\\[a-fA-F0-9]{{1,6}}+{WS}?+)|(\\[^\r\n\f])|(\\\Z))')
++RE_CSS_STR_ESC = re.compile(fr'(?:(\\[a-fA-F0-9]{{1,6}}+{WS}?+)|(\\[^\r\n\f])|(\\\Z)|(\\{NEWLINE}))')
+ # Pattern to break up `nth` specifiers
+ RE_NTH = re.compile(fr'(?P<s1>[-+])?+(?P<a>[0-9]++n?+|n)(?:(?<=n){WSC}*+(?P<s2>[-+]){WSC}*+(?P<b>[0-9]++))?+', re.I)
+ # Pattern to iterate multiple values.
+@@ -221,8 +221,8 @@ RE_VALUES = re.compile(fr'(?:(?P<value>{VALUE})|(?P<split>{WSC}*+,{WSC}*+))', re
+ # Whitespace checks
+ RE_WS = re.compile(WS)
+ RE_WS_BEGIN = re.compile(fr'^{WSC}*+')
+-RE_WS_END = re.compile(fr'^(?:[ \t]|(?>\n\r|[\n\f\r])|{COMMENTS})*+')
+-RE_CUSTOM = re.compile(fr'^{PAT_PSEUDO_CLASS_CUSTOM}$', re.X)
++RE_WS_TAIL = re.compile(fr'{WSC}*+\Z')
++RE_CUSTOM = re.compile(fr'^:{IDENTIFIER}\Z', re.X)
+ RE_PSEUDO_CLASS_SPECIAL = re.compile(PAT_PSEUDO_CLASS_SPECIAL, re.I | re.X | re.U)
+ RE_PSEUDO_IGNORE = re.compile(PAT_PSEUDO_CLASS, re.X | re.I | re.U)
+ 
+@@ -258,7 +258,7 @@ def _cached_css_compile(
+     pattern: str,
+     namespaces: ct.Namespaces | None,
+     custom: ct.CustomSelectors | None,
+-    ignore: tuple[str] | None = None,
++    ignore: tuple[str, ...] | None = None,
+     flags: int = 0,
+     max_selectors: int = SELECTOR_LIMIT
+ ) -> cm.SoupSieve:
+@@ -321,6 +321,12 @@ def css_unescape(content: str) -> str:
+     )
+ 
+ 
++def normalize_name(name: str) -> str:
++    """Normalize a pseudo-class name: replace null characters, resolve escapes, and lowercase ASCII letters."""
++
++    return util.lower(css_unescape(name.replace('\x00', '\ufffd')))
++
++
+ def escape(ident: str) -> str:
+     """Escape identifier."""
+ 
+@@ -685,16 +691,18 @@ CSS_OPTIONAL = CSSPattern(
+ # CSS pattern for `:placeholder-shown`
+ CSS_PLACEHOLDER_SHOWN = CSSPattern(
+     f'''
+-    html|input:is(
+-        {INPUT_TEXT_STATE},
+-        [type=search],
+-        [type=url],
+-        [type=tel],
+-        [type=email],
+-        [type=password],
+-        [type=number]
+-    )[placeholder]:not([placeholder='']):is(:not([value]), [value=""]),
+-    html|textarea[placeholder]:not([placeholder=''])
++    html|*:is(
++        input:is(
++            {INPUT_TEXT_STATE},
++            [type=search],
++            [type=url],
++            [type=tel],
++            [type=email],
++            [type=password],
++            [type=number]
++        ),
++        textarea
++    )[placeholder]:not([placeholder=''])
+     ''',
+     FLG_PSEUDO | FLG_HTML | FLG_PLACEHOLDER_SHOWN
+ )
+@@ -724,42 +732,28 @@ CSS_READ_WRITE = CSSPattern(
+ )
+ # CSS pattern for `:read-only`
+ CSS_READ_ONLY = CSSPattern('html|*:not(:read-write)', FLG_PSEUDO | FLG_HTML)
+-# CSS pattern for `:in-range`
+-CSS_IN_RANGE = CSSPattern(
+-    '''
++# Inputs that can be in or out of range. A `range` input always has range limitations as its bounds have defaults.
++# Elements barred from constraint validation (disabled, `readonly` where it applies, or in a `datalist`) match neither.
++INPUT_RANGE = '''
+     html|input:is(
+-        [type="date"],
+-        [type="month"],
+-        [type="week"],
+-        [type="time"],
+-        [type="datetime-local"],
+-        [type="number"],
++        :is(
++            [type="date"],
++            [type="month"],
++            [type="week"],
++            [type="time"],
++            [type="datetime-local"],
++            [type="number"]
++        ):is(
++            [min],
++            [max]
++        ):not([readonly]),
+         [type="range"]
+-    ):is(
+-        [min],
+-        [max]
+-    )
+-    ''',
+-    FLG_PSEUDO | FLG_HTML | FLG_IN_RANGE
+-)
++    ):not(:disabled, html|datalist *)
++'''
++# CSS pattern for `:in-range`
++CSS_IN_RANGE = CSSPattern(INPUT_RANGE, FLG_PSEUDO | FLG_HTML | FLG_IN_RANGE)
+ # CSS pattern for `:out-of-range`
+-CSS_OUT_OF_RANGE = CSSPattern(
+-    '''
+-    html|input:is(
+-        [type="date"],
+-        [type="month"],
+-        [type="week"],
+-        [type="time"],
+-        [type="datetime-local"],
+-        [type="number"],
+-        [type="range"]
+-    ):is(
+-        [min],
+-        [max]
+-    )
+-    ''',
+-    FLG_PSEUDO | FLG_HTML | FLG_OUT_OF_RANGE
+-)
++CSS_OUT_OF_RANGE = CSSPattern(INPUT_RANGE, FLG_PSEUDO | FLG_HTML | FLG_OUT_OF_RANGE)
+ # CSS pattern for :open
+ CSS_OPEN = CSSPattern('html|*:is(details, dialog)[open]', FLG_PSEUDO | FLG_HTML)
+ # CSS pattern for :muted
+@@ -796,7 +790,8 @@ class CSSParser:
+         SelectorPattern("class", PAT_CLASS),
+         SelectorPattern("tag", PAT_TAG),
+         SelectorPattern("attribute", PAT_ATTR),
+-        SelectorPattern("combine", PAT_COMBINE)
++        SelectorPattern("combine", PAT_COMBINE),
++        SelectorPattern("comment", COMMENTS)
+     )
+ 
+     # Pseudos that expand to selectors
+@@ -838,6 +833,7 @@ class CSSParser:
+         self.debug = self.flags & util.DEBUG
+         self.nostrict = self.flags & util.NOSTRICT
+         self.custom = custom
++        # Names are expected to be normalized with `normalize_name`.
+         self.ignore = frozenset([] if ignore is None else ignore)
+         self.count = 0
+         self.maxsel = max_selectors
+@@ -884,7 +880,7 @@ class CSSParser:
+             # Value ends with
+             # `$=` should match nothing if the value is empty, so use `(?!)` which cannot be matched.
+             value = r'(?!)' if not value else re.escape(value)
+-            pattern = re.compile(r'.*?%s$' % value, flags)
++            pattern = re.compile(r'.*?%s\Z' % value, flags)
+         elif op.startswith('*'):
+             # Value contains
+             # `*=` should match nothing if the value is empty, so use `(?!)` which cannot be matched.
+@@ -894,17 +890,17 @@ class CSSParser:
+             # Value contains word within space separated list
+             # `*~` should match nothing if the value is empty, so use `(?!)` which cannot be matched.
+             value = r'(?!)' if not value or RE_WS.search(value) else re.escape(value)
+-            pattern = re.compile(r'.*?(?:(?<=^)|(?<=[ \t\r\n\f]))%s(?=(?:[ \t\r\n\f]|$)).*' % value, flags)
++            pattern = re.compile(r'.*?(?:(?<=^)|(?<=[ \t\r\n\f]))%s(?=(?:[ \t\r\n\f]|\Z)).*' % value, flags)
+         elif op.startswith('|'):
+             # Value starts with word in dash separated list
+-            pattern = re.compile(r'^%s(?:-.*)?$' % re.escape(value), flags)
++            pattern = re.compile(r'^%s(?:-.*)?\Z' % re.escape(value), flags)
+         elif op.startswith('!'):
+             # Value does not matches
+-            pattern = re.compile(r'^(?!%s$)' % re.escape(value), flags)
++            pattern = re.compile(r'^(?!%s\Z)' % re.escape(value), flags)
+             inverse = True
+         else:
+             # Value matches
+-            pattern = re.compile(r'^%s$' % re.escape(value), flags)
++            pattern = re.compile(r'^%s\Z' % re.escape(value), flags)
+ 
+         if html_insensitive and pattern:
+             pattern2 = re.compile(pattern.pattern, re.DOTALL)
+@@ -965,7 +961,10 @@ class CSSParser:
+         pseudo = util.lower(css_unescape(m.group('name')))
+         if m.group('open'):
+             complex_pseudo = True
+-        if complex_pseudo and pseudo in PSEUDO_COMPLEX:
++        if pseudo.startswith(':--') and not complex_pseudo:
++            # A custom selector whose leading dashes are escaped.
++            has_selector = self.parse_pseudo_class_custom(sel, m, has_selector)
++        elif complex_pseudo and pseudo in PSEUDO_COMPLEX:
+             context = self.parse_pseudo_open(pseudo, m.end(0), sel.selectors.append, is_relative)
+             has_selector = True
+         elif not complex_pseudo and pseudo in PSEUDO_SIMPLE:
+@@ -1074,8 +1073,15 @@ class CSSParser:
+                 _s2 = '-'
+             if nth_parts.group('b'):
+                 _s2 += nth_parts.group('b')
+-            s1 = int(_s1, 10) if _s1 else 0
+-            s2 = int(_s2, 10) if _s2 else 0
++            try:
++                s1 = int(_s1, 10) if _s1 else 0
++                s2 = int(_s2, 10) if _s2 else 0
++            except ValueError:
++                raise SelectorSyntaxError(
++                    f"The 'An+B' value at position {m.start(0)} is too large",
++                    self.pattern,
++                    m.start(0)
++                ) from None
+ 
+         pseudo_sel = mdict['name']
+         if postfix == '_child':
+@@ -1318,13 +1324,17 @@ class CSSParser:
+         for key, m in iselector:
+             child: _SelectorContext | None = None
+ 
++            if key == 'comment':
++                # A comment between the parts of a compound selector is ignored.
++                continue
++
+             if key not in ('combine', 'pseudo_close'):
+                 self.increment_count()
+ 
+             # Handle parts
+             if self.ignore:
+                 mi = RE_PSEUDO_IGNORE.match(m.group(0))
+-                if mi is not None and mi.group('name').lower() in self.ignore:
++                if mi is not None and util.lower(css_unescape(mi.group('name'))) in self.ignore:
+                     raise SelectorSyntaxError(
+                         f"The selector '{mi.group('name')}' at position {m.start(0)}, has been disallowed",
+                         self.pattern,
+@@ -1477,13 +1487,10 @@ class CSSParser:
+         # Ignore whitespace and comments at start and end of pattern
+         m = RE_WS_BEGIN.search(pattern)
+         index = m.end(0) if m else 0
+-        m = RE_WS_END.search(pattern[::-1])
+-        offset = m.end(0) if m else 0
+-        end = len(pattern) - (1 + offset)
+ 
+         if self.debug:  # pragma: no cover
+             print(f'## PARSING: {pattern!r}')
+-        while index <= end:
++        while RE_WS_TAIL.match(pattern, index) is None:
+             m = None
+             for v in self.CSS_TOKENS:
+                 m = v.match(pattern, index, self.flags)
+diff --git a/soupsieve/css_types.py b/soupsieve/css_types.py
+index f062023..8205f39 100644
+--- a/soupsieve/css_types.py
++++ b/soupsieve/css_types.py
+@@ -467,12 +467,16 @@ class CustomSelectors(ImmutableDict[str, SelectorList]):
+         for k, v in arg.items():
+             if not isinstance(k, str):
+                 raise TypeError(f'{self.__class__.__name__} keys must be strings')
+-            # Validate key
+-            k = cp.css_unescape(k).lower()
+-            if k in self._d:
+-                raise KeyError(f'Custom selector {k} was defined twice')
++            # Validate key as it is written, then resolve escapes.
++            k = k.replace('\x00', '\ufffd')
+             if cp.RE_CUSTOM.match(k) is None:
+                 raise cp.SelectorSyntaxError(f"The name '{k}' is not a valid custom pseudo-class name")
++            name = cp.normalize_name(k)
++            if not name.startswith(':--'):
++                raise cp.SelectorSyntaxError(f"The name '{k}' is not a valid custom pseudo-class name")
++            k = name
++            if k in self._d:
++                raise KeyError(f'Custom selector {k} was defined twice')
+             # Compile value
+             if isinstance(v, str):
+                 v = cp.CSSParser(v, max_selectors=max_selectors, custom=self._d).process_selectors(flags=cp.FLG_PSEUDO)
+@@ -481,7 +485,7 @@ class CustomSelectors(ImmutableDict[str, SelectorList]):
+             # Monitor count
+             max_selectors -= v.count
+             self._d[k] = v
+-        self._hash = hash(tuple([(x, y) for x, y in sorted(self._d.items())] + [max_selectors]))
++        self._hash = hash(tuple([(x, y) for x, y in sorted(self._d.items())]))
+ 
+ 
+ def _pickle(p: Immutable) -> Any:
