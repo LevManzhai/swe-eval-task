@@ -1,0 +1,1016 @@
+diff --git a/bracex/__init__.py b/bracex/__init__.py
+index e73db40..996f427 100644
+--- a/bracex/__init__.py
++++ b/bracex/__init__.py
+@@ -19,10 +19,9 @@ CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFT
+ IN THE SOFTWARE.
+ """
+ from __future__ import annotations
+-import itertools
+-import math
+ import re
+-from typing import Iterator, Pattern, Match, Iterable, AnyStr, Any
++from bisect import bisect_left
++from typing import Iterator, AnyStr, Any
+ from . import __meta__
+ 
+ __all__ = ('expand', 'iexpand')
+@@ -30,16 +29,26 @@ __all__ = ('expand', 'iexpand')
+ __version__ = __meta__.__version__
+ __version_info__ = __meta__.__version_info__
+ 
+-_alpha = [chr(x) if x != 0x5c else '' for x in range(ord('A'), ord('z') + 1)]
+-_nalpha = list(reversed(_alpha))
+-
+-RE_INT_ITER = re.compile(r'(-?((?:0(?=\d))*)\d+)\.{2}(-?((?:0(?=\d))*)\d+)(?:\.{2}-?(((?:0(?=\d))*)\d+))?(?=\})')
+-RE_CHR_ITER = re.compile(r'([A-Za-z])\.{2}([A-Za-z])(?:\.{2}-?(((?:0(?=\d))*)\d+))?(?=\})')
+-
+ DEFAULT_LIMIT = 1000
+ 
+ MAX_NEG_INT_64 = -2 ** 63
+-MAX_INT_64 = abs(MAX_NEG_INT_64 + 1)
++MAX_INT_64 = 2 ** 63 - 1
++
++# Tokens that matter to brace parsing. Escapes are consumed so that the escaped character is ignored.
++# `${` raises the nesting level (like Bash, parameter expansion inhibits brace expansion until its `}`).
++# `..` not followed by `}` counts like a comma when looking for the end of a group.
++RE_TOKEN = re.compile(r'\\.?|\$\{|[{},]|\.\.(?!\})', re.DOTALL)
++RE_ESCAPE = re.compile(r'\\(.)', re.DOTALL)
++
++# Valid sequence terms (`{x..y[..incr]}`). Only ASCII digits and letters are allowed.
++RE_INT_SEQ = re.compile(r'([-+]?[0-9]+)\.\.([-+]?[0-9]+)(?:\.\.([-+]?[0-9]+))?')
++RE_CHR_SEQ = re.compile(r'([A-Za-z])\.\.([A-Za-z])(?:\.\.([-+]?[0-9]+))?')
++# Something that starts like a sequence: a valid left term and a right term that starts like a valid term.
++RE_SEQ_START = re.compile(r'(?:[-+]?[0-9]+|[A-Za-z])\.\.(?:[-+]?[0-9]|[A-Za-z](?:\.|$))')
++
++_OPEN = 0
++_DOPEN = 1
++_COMMA = 2
+ 
+ 
+ def int64(string: str) -> int:
+@@ -89,67 +98,180 @@ def iexpand(
+             yield entry
+ 
+ 
+-class StringIter:
+-    """Preprocess replace tokens."""
++class _Seq:
++    """A concatenation of literal strings and groups."""
+ 
+-    def __init__(self, string: str) -> None:
++    __slots__ = ('items', 'count')
++
++    def __init__(self) -> None:
+         """Initialize."""
+ 
+-        self._string = string
+-        self._index = 0
++        self.items = []  # type: list[Any]
++        self.count = 1
++
++
++class _Alt:
++    """A comma separated group: a list of alternatives (each a `_Seq`)."""
+ 
+-    def __iter__(self) -> "StringIter":  # pragma: no cover
+-        """Iterate."""
++    __slots__ = ('parts', 'count')
++
++    def __init__(self) -> None:
++        """Initialize."""
+ 
+-        return self
++        self.parts = []  # type: list[_Seq]
++        self.count = 0
+ 
+-    def __next__(self) -> str:
+-        """Python 3 iterator compatible next."""
+ 
+-        return self.iternext()
++class _Range:
++    """A lazily evaluated numeric or character sequence."""
+ 
+-    def match(self, pattern: Pattern[str]) -> Match[str] | None:
+-        """Perform regex match at index."""
++    __slots__ = ('start', 'step', 'count', 'width', 'chars')
+ 
+-        m = pattern.match(self._string, self._index)
+-        if m:
+-            self._index = m.end()
+-        return m
++    def __init__(self, start: int, step: int, count: int, width: int, chars: bool) -> None:
++        """Initialize."""
+ 
+-    @property
+-    def index(self) -> int:
+-        """Get current index."""
++        self.start = start
++        self.step = step
++        self.count = count
++        self.width = width
++        self.chars = chars
+ 
+-        return self._index
++    def value(self, index: int) -> str:
++        """Get the value at the given index."""
+ 
+-    def previous(self) -> str:  # pragma: no cover
+-        """Get previous char."""
++        value = self.start + index * self.step
++        if self.chars:
++            # Like before, a backslash is not something we can emit as a character.
++            return '' if value == 0x5c else chr(value)
++        if self.width:
++            return f'{value:0{self.width}d}'
++        return str(value)
+ 
+-        return self._string[self._index - 1]
+ 
+-    def advance(self, count: int) -> None:
+-        """Advanced the index."""
++class _Scanner:
++    """
++    Lazily scan the pattern from left to right.
+ 
+-        self._index += count
++    For every `{` it finds where Bash would consider the group to end (the first `}` at the group's level
++    that follows a `,` or `..` at the group's level). It also records plain bracket matching for `{` and `${`
++    which is used to skip over nested regions. Scanning is incremental so that we never look further into
++    the pattern than we need to.
++    """
+ 
+-    def rewind(self, count: int) -> None:
+-        """Rewind index."""
++    def __init__(self, string: str) -> None:
++        """Initialize."""
+ 
+-        if count > self._index:  # pragma: no cover
+-            raise ValueError("Can't rewind past beginning!")
++        self.string = string
++        self.tokens = RE_TOKEN.finditer(string)
++        self.done = False
++        self.pos = -1
++        # Positions and kinds of `{`, `${`, and `,` tokens (sorted by position).
++        self.spos = []  # type: list[int]
++        self.skind = []  # type: list[int]
++        # Bash group ends and whether a top level comma was seen.
++        self.match = {}  # type: dict[int, int]
++        self.comma = set()  # type: set[int]
++        # Plain bracket matching.
++        self.smatch = {}  # type: dict[int, int]
++        self.stack = []  # type: list[int]
++        # Pending group scans, grouped by relative nesting level: [key, none, dots, commas].
++        # A bucket's level is `key - base`. The last bucket always has the lowest level.
++        self.base = 0
++        self.buckets = []  # type: list[list[Any]]
++
++    def advance(self) -> bool:
++        """Process the next token."""
++
++        if self.done:
++            return False
++        m = next(self.tokens, None)
++        if m is None:
++            self.done = True
++            self.pos = len(self.string)
++            return False
++
++        pos = m.start()
++        self.pos = pos
++        c = m.group(0)
++        buckets = self.buckets
++        if c == '{':
++            self.spos.append(pos)
++            self.skind.append(_OPEN)
++            self.stack.append(pos)
++            self.base -= 1
++            buckets.append([self.base, [pos], [], []])
++        elif c == '${':
++            self.spos.append(pos)
++            self.skind.append(_DOPEN)
++            self.stack.append(pos)
++            self.base -= 1
++        elif c == '}':
++            if self.stack:
++                self.smatch[self.stack.pop()] = pos
++            if buckets and buckets[-1][0] == self.base:
++                top = buckets[-1]
++                for s in top[2]:
++                    self.match[s] = pos
++                for s in top[3]:
++                    self.match[s] = pos
++                    self.comma.add(s)
++                top[2] = []
++                top[3] = []
++                if top[1]:
++                    top[0] += 1
++                else:
++                    buckets.pop()
++            self.base += 1
++            if len(buckets) > 1 and buckets[-1][0] == self.base and buckets[-2][0] == self.base:
++                a = buckets.pop()
++                b = buckets[-1]
++                if len(a[1]) + len(a[2]) + len(a[3]) > len(b[1]) + len(b[2]) + len(b[3]):
++                    a, b = b, a
++                    buckets[-1] = b
++                b[1].extend(a[1])
++                b[2].extend(a[2])
++                b[3].extend(a[3])
++        elif c == ',':
++            self.spos.append(pos)
++            self.skind.append(_COMMA)
++            if buckets and buckets[-1][0] == self.base:
++                top = buckets[-1]
++                if top[1] or top[2]:
++                    top[3].extend(top[1])
++                    top[3].extend(top[2])
++                    top[1] = []
++                    top[2] = []
++        elif c == '..':
++            if buckets and buckets[-1][0] == self.base:
++                top = buckets[-1]
++                if top[1]:
++                    top[2].extend(top[1])
++                    top[1] = []
++        return True
++
++    def get_match(self, index: int, end: int) -> int | None:
++        """Get the end of the Bash group starting at `index` if it is before `end`."""
++
++        while index not in self.match and self.pos < end and self.advance():
++            pass
++        m = self.match.get(index)
++        return m if m is not None and m < end else None
+ 
+-        self._index -= count
++    def get_smatch(self, index: int, end: int) -> int | None:
++        """Get the plain bracket match of the `{` or `${` at `index` if it is before `end`."""
+ 
+-    def iternext(self) -> str:
+-        """Iterate through characters of the string."""
++        while index not in self.smatch and self.pos < end and self.advance():
++            pass
++        m = self.smatch.get(index)
++        return m if m is not None and m < end else None
+ 
+-        try:
+-            char = self._string[self._index]
+-            self._index += 1
+-        except IndexError as e:  # pragma: no cover
+-            raise StopIteration from e
++    def next_token(self, index: int, end: int) -> int:
++        """Get the index (into `spos`) of the first structural token at or after `index`."""
+ 
+-        return char
++        spos = self.spos
++        while (not spos or spos[-1] < index) and self.pos < end and self.advance():
++            pass
++        return bisect_left(spos, index)
+ 
+ 
+ class ExpandBrace:
+@@ -164,7 +286,6 @@ class ExpandBrace:
+         """Initialize."""
+ 
+         self.max_limit = limit
+-        self.expanding = False
+         self.keep_escapes = keep_escapes
+         self.return_empty = return_empty
+ 
+@@ -177,355 +298,298 @@ class ExpandBrace:
+             )
+         return count
+ 
+-    def set_expanding(self) -> bool:
+-        """Set that we are expanding a sequence, and return whether a release is required by the caller."""
+-
+-        status = not self.expanding
+-        if status:
+-            self.expanding = True
+-        return status
+-
+-    def is_expanding(self) -> bool:
+-        """Get status of whether we are expanding."""
+-
+-        return self.expanding
++    def literal(self, text: str) -> str:
++        """Process escapes in literal text."""
+ 
+-    def release_expanding(self, release: bool) -> None:
+-        """Release the expand status."""
++        if self.keep_escapes or '\\' not in text:
++            return text
++        return RE_ESCAPE.sub(r'\1', text)
+ 
+-        if release:
+-            self.expanding = False
+-
+-    def get_escape(self, c: str, i: StringIter) -> str:
+-        """Get an escape."""
+-
+-        try:
+-            escaped = next(i)
+-        except StopIteration:
+-            escaped = ''
+-        return c + escaped if self.keep_escapes else escaped
+-
+-    def squash(self, a: Iterable[str], b: Iterable[str]) -> Iterator[str]:
++    def find_open(self, index: int, lo: int, hi: int) -> int | None:
+         """
+-        Returns a generator that squashes two iterables into one.
++        Find the next candidate `{` at or after `index` within `[lo, hi)`.
+ 
+-        ```
+-        ['this', 'that'], [[' and', ' or']] => ['this and', 'this or', 'that and', 'that or']
+-        ```
++        `${...}` regions are skipped, and `{}` at the very start of the text is not a candidate.
+         """
+ 
+-        for x in itertools.product(a, b):
+-            if all(i is EMPTY for i in x):
+-                yield EMPTY
+-            else:
+-                yield ''.join(x)
+-
+-    def chain(self, *iterables: Any) -> Iterator[str]:
+-        """Chain iterables."""
+-
+-        for iterable in iterables:
+-            yield from iterable
+-
+-    def flatten(self, iterables: Any) -> Iterator[str]:
+-        """Flatten out results."""
+-
+-        for item in iterables:
+-            if isinstance(item, list):
+-                yield from self.flatten(item)
+-                continue
+-            yield item
+-
+-    def get_literals(
+-        self,
+-        c: str,
+-        i: StringIter,
+-        depth: int,
+-        ignore_end: bool = False
+-    ) -> tuple[list[str | Iterator[str]], int]:
+-        """
+-        Get a string literal.
+-
+-        Gather all the literal chars up to opening curly or closing brace.
+-        Also gather chars between braces and commas within a group (is_expanding).
+-        """
+-
+-        result = []  # type: list[str | Iterator[str]]
+-        is_dollar = False
+-        count = 1
+-        literal = ''
+-
+-        try:
+-            while c:
+-                ignore_brace = is_dollar
+-                is_dollar = False
+-
+-                if c == '$':
+-                    is_dollar = True
+-                    literal += c
+-
+-                elif c == '\\':
+-                    literal += self.get_escape(c, i)
+-
+-                elif not ignore_brace and c == '{':
+-
+-                    if literal:
+-                        result.append(literal)
+-                        literal = ''
+-
+-                    # Try and get the group
+-                    try:
+-                        seq, scount = self.get_sequence(next(i), i, depth + 1)
+-                        count *= scount
+-                        result.append(seq)
+-                    except StopIteration:
+-                        # There are no characters after `{`
+-                        # Save `{` and stop parsing.
+-                        literal += c
+-                        raise
+-
+-                elif self.is_expanding() and (c == ',' or (c == '}' and not ignore_end)):
+-                    # We are Expanding within a group and found a group delimiter
+-                    # Return what we gathered before the group delimiters.
+-
+-                    ignore_end = False
+-
+-                    if literal:
+-                        result.append(literal)
+-
+-                    i.rewind(1)
++        sc = self.scanner
++        string = self.string
++        spos = sc.spos
++        skind = sc.skind
++        while True:
++            t = sc.next_token(index, hi)
++            while True:
++                if t == len(spos):
++                    if sc.pos < hi and sc.advance():
++                        continue
+                     break
+-                else:
+-                    literal += c
+-
+-                c = next(i)
+-        except StopIteration:
+-            # Ensure we store any remaining literals
+-            if literal:
+-                result.append(literal)
+-
+-        return result, self.account(count)
++                if skind[t] != _COMMA or spos[t] >= hi:
++                    break
++                t += 1
++            if t >= len(spos) or spos[t] >= hi:
++                return None
++            q = spos[t]
++            if skind[t] == _DOPEN:
++                m = sc.get_smatch(q, hi)
++                if m is None:
++                    return None
++                index = m + 1
++                continue
++            if q == lo and q + 1 < hi and string[q + 1] == '}':
++                index = q + 1
++                continue
++            return q
+ 
+-    def get_sequence(self, c: str, i: StringIter, depth: int) -> tuple[Iterator[str], int]:
++    def get_sequence(self, index: int, hi: int) -> tuple[int, Any] | None:
+         """
+-        Get the sequence.
++        Evaluate the candidate group starting with the `{` at `index`.
+ 
+-        Get sequence between `{}`, such as: `{a,b}`, `{1..2[..inc]}`, etc.
+-        It will basically crawl to the end or find a valid series.
++        Returns `None` if the `{` is to be treated as text (parsing restarts after it),
++        or the index of the closing `}` with either an `_Alt` (whose parts still need to be parsed),
++        a `_Range`, or `None` if the whole group is kept as text.
+         """
+ 
+-        result = []  # type: list[str | Iterator[str] | Iterable[str | Iterator[str]]]
+-        release = self.set_expanding()
+-        has_comma = False  # Used to indicate validity of group (`{1..2}` are an exception).
+-        is_empty = True  # Tracks whether the current slot is empty `{slot,slot,slot}`.
+-        counts = []
++        sc = self.scanner
++        end = sc.get_match(index, hi)
++        if end is None:
++            return None
+ 
+-        # Detect numerical and alphabetic series: `{1..2}` etc.
+-        i.rewind(1)
+-        item, count = self.get_range(i)
+-        i.advance(1)
+-        if item is not None:
+-            self.release_expanding(release)
+-            return item, self.account(count)
++        if index in sc.comma:
++            return end, _Alt()
+ 
++        string = self.string
++        start = index + 1
+         try:
+-            while True:
+-                # Bash has some special top level logic. if `}` follows `{` but hasn't matched
+-                # a group yet, keep going except when the first 2 bytes are `{}` which gets
+-                # completely ignored.
+-                keep_looking = depth == 1 and not has_comma
+-                if (c == '}' and (not keep_looking or i.index == 2)):
+-                    self.release_expanding(release)
+-
+-                    # Handle empty slot
+-                    if is_empty:
+-                        result.append(EMPTY)
+-                        if has_comma:
+-                            counts.append(1)
+-
+-                    # Sequence is not valid
+-                    if not has_comma:
+-                        count = 1
+-                        temp = iter(['{'])
+-                        for r in self.flatten(result):
+-                            temp = self.squash(temp, [r] if isinstance(r, str) else r)
+-                        temp = self.squash(temp, ['}'])
+-                        return temp, self.account(math.prod(counts, start=1))
+-
+-                    # Format return for a sequence
+-                    fin = iter([])  # type: Iterator[str]
+-                    start = 0
+-                    l = len(result)
+-                    for e, x in enumerate(result):
+-                        if not isinstance(x, str):
+-                            if e != start:
+-                                fin = self.chain(fin, result[start:e])
+-                            if isinstance(x, list):
+-                                temp = iter([EMPTY])
+-                                for y in x:
+-                                    temp = self.squash(temp, [y] if isinstance(y, str) else y)
+-                                fin = self.chain(fin, temp)
+-                            else:
+-                                fin = self.chain(fin, result[e])
+-                            start = e + 1
+-                    if start < l:
+-                        fin = self.chain(fin, result[start:])
+-                    return fin, self.account(sum(counts))
+-
+-                elif c == ',':
+-                    # Must be the first element in the list.
+-                    has_comma = True
+-                    if is_empty:
+-                        result.append(EMPTY)
+-                        counts.append(1)
+-                    else:
+-                        is_empty = True
+-
+-                else:
+-                    # Lower level: Try to find group, but give up if cannot acquire.
+-                    value, lcount = self.get_literals(c, i, depth, keep_looking)
+-                    counts.append(lcount)
+-                    if value is not None:
+-                        if len(value) > 1:
+-                            result.append(value)
+-                        else:
+-                            result.extend(value)
+-                        is_empty = False
+-
+-                c = next(i)
+-
+-        except StopIteration:
+-            self.release_expanding(release)
+-
+-        # Sequence is not valid
+-        temp2 = iter(['{'])  # type: Iterator[str]
+-        l = len(result)
+-        last_str = False
+-        for r in self.flatten(result):
+-            is_str = isinstance(r, str)
+-            temp2 = self.squash(temp2, [(',' if last_str else '') + r] if is_str else r)
+-            last_str = is_str
+-        return temp2, self.account(math.prod(counts, start=1))
+-
+-    def get_range(self, i: StringIter) -> tuple[Iterator[str] | None, int]:
+-        """
+-        Check and retrieve range if value is a valid range.
+-
+-        Here we are looking to see if the value is series or range.
+-        We look for `{1..2[..inc]}` or `{a..z[..inc]}` (negative numbers are fine).
+-        """
+-
+-        index = i.index
+-        try:
+-            m = i.match(RE_INT_ITER)
++            m = RE_INT_SEQ.fullmatch(string, start, end)
+             if m:
+-                return self.get_int_range(m)
+-
+-            m = i.match(RE_CHR_ITER)
++                return end, self.get_int_range(m)
++            m = RE_CHR_SEQ.fullmatch(string, start, end)
+             if m:
+-                return self.get_char_range(m)
+-        except Exception:
+-            i.rewind(i.index - index)
+-            pass
+-
+-        return None, 0
++                return end, self.get_char_range(m)
++        except ValueError:
++            return end, None
++
++        if RE_SEQ_START.match(string, start, end):
++            return end, None
++        return None
++
++    @staticmethod
++    def get_step(m: re.Match[str], group: int) -> int:
++        """Get the increment."""
++
++        increment = m.group(group)
++        if increment is None:
++            return 1
++        inc = int(increment)
++        if abs(inc) > MAX_INT_64:
++            raise ValueError('Increment is too large')
++        return abs(inc) or 1
++
++    def get_int_range(self, m: re.Match[str]) -> _Range:
++        """Get an integer range between start and end and increments of increment."""
+ 
+-    def format_values(self, values: Iterable[int], padding: int) -> Iterator[str]:
+-        """Get padding adjusting for negative values."""
++        lhs = m.group(1)
++        rhs = m.group(2)
++        first = int64(lhs)
++        last = int64(rhs)
++        inc = self.get_step(m, 3)
++        int64(str(last - first))
++
++        # Zero padding as Bash does it: only a leading `0` or `-0` requests padding,
++        # but the width includes any sign.
++        lhs_l = len(lhs)
++        rhs_l = len(rhs)
++        width = 0
++        if (lhs_l > 1 and lhs[0] == '0') or (lhs_l > 2 and lhs[0] == '-' and lhs[1] == '0'):
++            width = lhs_l
++        if (rhs_l > 1 and rhs[0] == '0') or (rhs_l > 2 and rhs[0] == '-' and rhs[1] == '0'):
++            width = max(width, rhs_l)
++        if width:
++            width = max(width, lhs_l, rhs_l)
++
++        count = abs(last - first) // inc + 1
++        return _Range(first, inc if first <= last else -inc, count, width, False)
++
++    def get_char_range(self, m: re.Match[str]) -> _Range:
++        """Get a range of alphabetic characters."""
+ 
+-        for value in values:
+-            yield "{:0{pad}d}".format(value, pad=padding) if padding else str(value)
++        first = ord(m.group(1))
++        last = ord(m.group(2))
++        inc = self.get_step(m, 3)
++        count = abs(last - first) // inc + 1
++        return _Range(first, inc if first <= last else -inc, count, 0, True)
++
++    def split_group(self, start: int, end: int) -> list[tuple[int, int]]:
++        """Split the content of a group at its top level commas."""
++
++        sc = self.scanner
++        spos = sc.spos
++        skind = sc.skind
++        parts = []
++        index = start
++        t = bisect_left(spos, index)
++        while t < len(spos) and spos[t] < end:
++            q = spos[t]
++            if skind[t] == _COMMA:
++                parts.append((start, q))
++                start = q + 1
++                t += 1
++            else:
++                m = sc.smatch[q]
++                t = bisect_left(spos, m + 1, t + 1)
++        parts.append((start, end))
++        return parts
+ 
+-    def get_int_range(self, m: re.Match[str]) -> tuple[Iterator[str], int]:
+-        """Get an integer range between start and end and increments of increment."""
++    def parse_text(self, lo: int, hi: int, seq: _Seq, tasks: list[Any]) -> None:
++        """
++        Parse `string[lo:hi]` into `seq`.
+ 
+-        # Capture zero padding extent and capture numerical values without padding and limited to 19 digits.
+-        # 64-bit integers are no longer than 19 digits.
+-        spad = m.start(2), m.end(2)
+-        off = m.start(1)
+-        start = m.group(1)[:spad[0] - off] + m.group(1)[spad[1] - off:spad[1] - off + 19]
+-
+-        epad = m.start(4), m.end(4)
+-        off = m.start(3)
+-        end = m.group(3)[:epad[0] - off] + m.group(3)[epad[1] - off :epad[1] - off  + 19]
+-
+-        ipad = m.start(6), m.end(6)
+-        off = m.start(5)
+-        increment = m.group(5)[0:ipad[0] - off] + m.group(5)[ipad[1] - off:ipad[1] - off + 19] if m.group(5) else '1'
+-
+-        # Ensure values are within 64 bit range.
+-        first = int64(start)
+-        last = int64(end)
+-        inc = max(1, int64(increment))
+-
+-        spad_len = spad[1] - spad[0]
+-        epad_len = epad[1] - epad[0]
+-        padding = max(spad_len + len(start), epad_len + len(end)) if spad_len or epad_len else 0
+-
+-        if first < last:
+-            span = abs(last - first + 1)
+-            ainc = abs(inc)
+-            count = math.ceil(span / ainc) if ainc <= span else 1
+-            r = range(first, last + 1, inc)
+-        else:
+-            span = abs(first - last + 1)
+-            ainc = abs(inc)
+-            count = math.ceil(span / ainc) if ainc <= span else 1
+-            r = range(first, last - 1, -inc)
+-
+-        return self.format_values(r, padding), count
+-
+-    def get_char_range(self, m: re.Match[str]) -> tuple[Iterator[str], int]:
+-        """Get a range of alphabetic characters."""
++        If a comma group is found, the work needed to finish it, and the rest of the text, is queued in `tasks`.
++        """
+ 
+-        start = m.group(1)
+-        end = m.group(2)
++        string = self.string
++        lit_start = lo
++        index = lo
++        while True:
++            p = self.find_open(index, lo, hi)
++            if p is None:
++                break
++            result = self.get_sequence(p, hi)
++            if result is None:
++                # Treat `{` as text and keep looking right after it.
++                index = p + 1
++                continue
+ 
+-        # Capture zero padding extent and capture numerical values without padding and limited to 19 digits.
+-        # 64-bit integers are no longer than 19 digits.
+-        ipad = m.start(4), m.end(4)
+-        off = m.start(3)
+-        increment = m.group(3)[0:ipad[0] - off] + m.group(3)[ipad[1] - off:ipad[1] - off + 19] if m.group(3) else '1'
++            end, node = result
++            if node is None:
++                # Whole group is kept as text, continue after it as with any expansion.
++                index = lo = end + 1
++                continue
+ 
+-        # Ensure values are within 64 bit range.
+-        inc = max(1, int64(increment))
++            if lit_start < p:
++                seq.items.append(self.literal(string[lit_start:p]))
+ 
+-        inverse = start > end
+-        alpha = _nalpha if inverse else _alpha
++            if isinstance(node, _Range):
++                seq.items.append(node)
++                seq.count = self.account(seq.count * node.count)
++                index = lo = lit_start = end + 1
++                continue
+ 
+-        first = alpha.index(start)
+-        last = alpha.index(end)
++            # Comma group: parse the alternatives, add the group, then parse the remaining text.
++            tasks.append(('text', end + 1, hi, seq))
++            tasks.append(('group', node, seq))
++            tasks.extend(('part', a, b, node) for a, b in reversed(self.split_group(p + 1, end)))
++            return
++
++        if lit_start < hi:
++            seq.items.append(self.literal(string[lit_start:hi]))
++
++    def is_whole_group(self, lo: int, hi: int) -> bool:
++        """Check if the text is exactly one comma group (which can be flattened into its parent)."""
++
++        sc = self.scanner
++        return (
++            hi - lo > 1 and
++            self.string[lo] == '{' and
++            self.string[lo + 1] != '}' and
++            sc.match.get(lo) == hi - 1 and
++            lo in sc.comma
++        )
++
++    def parse(self, string: str) -> _Seq:
++        """Parse the string into a tree of sequences and groups (without recursion)."""
++
++        self.string = string
++        self.scanner = _Scanner(string)
++
++        root = _Seq()
++        tasks = [('text', 0, len(string), root)]  # type: list[Any]
++        while tasks:
++            task = tasks.pop()
++            kind = task[0]
++            if kind == 'text':
++                self.parse_text(task[1], task[2], task[3], tasks)
++            elif kind == 'part':
++                _, a, b, alt = task
++                if self.is_whole_group(a, b):
++                    # `{a,{b,c}}` is the same as `{a,b,c}`.
++                    self.get_sequence(a, b)
++                    tasks.extend(('part', x, y, alt) for x, y in reversed(self.split_group(a + 1, b - 1)))
++                else:
++                    seq = _Seq()
++                    tasks.append(('alt', seq, alt))
++                    tasks.append(('text', a, b, seq))
++            elif kind == 'alt':
++                _, seq, alt = task
++                alt.parts.append(seq)
++                alt.count = self.account(alt.count + seq.count)
++            else:
++                _, alt, seq = task
++                seq.items.append(alt)
++                seq.count = self.account(seq.count * alt.count)
+ 
+-        if first < last:
+-            span = last - first + 1
+-            count = math.ceil(span / inc) if inc <= abs(span) else 1
+-            r = range(first, last + 1, inc)
+-        else:
+-            span = first - last + 1
+-            count = math.ceil(span / inc) if inc <= abs(span) else 1
+-            r = range(first, last - 1, -inc)
+-        return (alpha[i] for i in r), count
++        self.string = ''
++        del self.scanner
++        return root
+ 
+-    def expand_str(self, string: str) -> Iterator[str]:
+-        """Expand the string."""
++    @staticmethod
++    def generate(root: _Seq) -> Iterator[str]:
++        """
++        Lazily generate the results without recursion.
+ 
+-        i = StringIter(string)
+-        values, _ = self.get_literals(next(i), i, 0)
++        Results are built as linked lists of pieces; `real` tracks whether anything but empty
++        alternatives contributed to a result (results made only of empty alternatives are dropped).
++        """
+ 
+-        # Squash the nested list by calculating the combinations
+-        results = iter([EMPTY])  # type: Iterator[str]
+-        for v in values:
+-            results = self.squash(results, [v] if isinstance(v, str) else v)
+-        return results
++        stack = []  # type: list[Any]
++        prefix = None  # type: Any
++        real = False
++        cont = (root.items, 0, None)  # type: Any
++        while True:
++            # Walk the continuation until we hit a group or run out.
++            while cont is not None:
++                items, idx, nxt = cont
++                if idx >= len(items):
++                    cont = nxt
++                    continue
++                item = items[idx]
++                cont = (items, idx + 1, nxt)
++                if isinstance(item, str):
++                    prefix = (item, prefix)
++                    real = True
++                    continue
++                stack.append((prefix, real, item, 0, cont))
++                break
++            else:
++                if real:
++                    pieces = []
++                    p = prefix
++                    while p is not None:
++                        pieces.append(p[0])
++                        p = p[1]
++                    pieces.reverse()
++                    yield ''.join(pieces)
++
++            if not stack:
++                return
++
++            prefix, real, node, k, cont = stack.pop()
++            if isinstance(node, _Alt):
++                if k + 1 < len(node.parts):
++                    stack.append((prefix, real, node, k + 1, cont))
++                cont = (node.parts[k].items, 0, cont)
++            else:
++                if k + 1 < node.count:
++                    stack.append((prefix, real, node, k + 1, cont))
++                prefix = (node.value(k), prefix)
++                real = True
+ 
+     def expand(self, string: str) -> Iterator[str]:
+         """Expand."""
+ 
+-        self.expanding = False
+         found_literal = False
+         if string:
+-            for x in self.expand_str(string):
+-                if x is EMPTY:
+-                    continue
++            for x in self.generate(self.parse(string)):
+                 found_literal = True
+                 yield x
+ 
+diff --git a/tests/test_brace.py b/tests/test_brace.py
+index 47ee887..fb26a11 100644
+--- a/tests/test_brace.py
++++ b/tests/test_brace.py
+@@ -529,3 +529,119 @@ class TestExpansionLimit(unittest.TestCase):
+         cp = subprocess.run([sys.executable, "-c", code], capture_output=True, timeout=60)
+         assert cp.returncode == 0, f"interpreter crashed: returncode={cp.returncode}"
+ 
++
++
++class TestBash53(unittest.TestCase):
++    """Test Bash 5.3 behaviors and robustness."""
++
++    def check(self, pattern, expected, **kwargs):
++        """Check a pattern for both `str` and `bytes`."""
++
++        self.assertEqual(bracex.expand(pattern, **kwargs), expected)
++        self.assertEqual(
++            bracex.expand(pattern.encode('utf-8'), **kwargs),
++            [x.encode('utf-8') for x in expected]
++        )
++
++    def test_parameter_expansion(self):
++        """`${` inhibits brace expansion until its matching `}`."""
++
++        self.check('${x:-{a,b}}', ['${x:-{a,b}}'])
++        self.check('x{${a,b},c}y', ['x${a,b}y', 'xcy'])
++        self.check('{a,b}${x}{c,d}', ['a${x}c', 'a${x}d', 'b${x}c', 'b${x}d'])
++
++    def test_trailing_backslash(self):
++        """A trailing backslash is kept."""
++
++        self.check('{a,b}\\', ['a\\', 'b\\'])
++        self.check('\\', ['\\'])
++
++    def test_signed_sequences(self):
++        """Unary plus is allowed in sequences."""
++
++        self.check('{+1..3}', ['1', '2', '3'])
++        self.check('{1..+3..2}', ['1', '3'])
++        self.check('{a..e..+2}', ['a', 'c', 'e'])
++        self.check('{+01..3}', ['1', '2', '3'])
++        self.check('{-01..+3}', ['-01', '000', '001', '002', '003'])
++
++    def test_unicode_digits(self):
++        """Only ASCII digits make sequences."""
++
++        self.assertEqual(bracex.expand('{١..٣}'), ['{١..٣}'])
++        self.assertEqual(bracex.expand('{1..3..٢}'), ['{1..3..٢}'])
++
++    def test_range_overflow(self):
++        """Ranges whose distance doesn't fit in 64 bits are literal."""
++
++        self.check('{-1..9223372036854775807..9223372036854775807}', ['{-1..9223372036854775807..9223372036854775807}'])
++        self.check('{9223372036854775807..-2..9223372036854775807}', ['{9223372036854775807..-2..9223372036854775807}'])
++
++    def test_invalid_sequence_groups(self):
++        """Groups with a top level `..` that aren't valid sequences."""
++
++        self.check('{1..3{a,b}}', ['{1..3{a,b}}'])
++        self.check('{1..a},b}', ['{1..a},b}'])
++        self.check('{a..x{b}},}', ['{a..xb}}', '{a..x'])
++        self.check('{a..c{1,2}}', ['{a..c1}', '{a..c2}'])
++
++    def test_unclosed_keeps_text(self):
++        """Unclosed groups keep all their characters."""
++
++        self.check('{a,{b}', ['{a,{b}'])
++        self.check('{,', ['{,'])
++        self.check('{,1{a,b1},', ['{,1a,', '{,1b1,'])
++
++    def test_empty_group_after_expansion(self):
++        """`{}` right after an expansion is text."""
++
++        self.check('{a,b}{},c}', ['a{},c}', 'b{},c}'])
++
++    def test_large_inputs(self):
++        """Large hostile patterns finish quickly and without recursion errors."""
++
++        patterns = [
++            ('{a,b}' * 20000, 1000),
++            ('{' + 'a,' * 40000 + '}', 1000),
++            ('{a,' * 20000 + '}' * 20000, 0),
++            ('{' * 20000 + 'a,b' + '}' * 20000, 0),
++            ('{1..' * 20000, 1000),
++            ('{a..x' * 20000 + '}' * 20000, 1000),
++            ('{1..3' * 20000 + '}' * 20000, 1000),
++            ('{' * 50000, 1000),
++            ('${' * 20000 + '}' * 20000, 1000),
++            ('{a..x{b}},}' * 5000, 1000),
++            ('{{' * 10000 + ',}' * 10000, 1000),
++        ]
++        old = sys.getrecursionlimit()
++        sys.setrecursionlimit(200)
++        try:
++            for pattern, limit in patterns:
++                start = time.perf_counter()
++                try:
++                    bracex.expand(pattern, limit=limit)
++                except bracex.ExpansionLimitException:
++                    pass
++                self.assertLess(time.perf_counter() - start, 2)
++        finally:
++            sys.setrecursionlimit(old)
++
++    def test_limit_raised_early(self):
++        """The limit is raised before parsing the rest of the pattern."""
++
++        start = time.perf_counter()
++        with self.assertRaises(bracex.ExpansionLimitException):
++            bracex.expand('{1..2000}' + '{' * 10 ** 6)
++        self.assertLess(time.perf_counter() - start, 0.5)
++
++    def test_exact_large_limit(self):
++        """Huge ranges are compared exactly with the limit."""
++
++        with self.assertRaises(bracex.ExpansionLimitException):
++            bracex.expand('{1..9223372036854775807}')
++
++    def test_lazy(self):
++        """`iexpand` doesn't build whole ranges."""
++
++        it = bracex.iexpand('a{1..9223372036854775807}b{x,y}', limit=0)
++        self.assertEqual([next(it) for _ in range(3)], ['a1bx', 'a1by', 'a2bx'])
