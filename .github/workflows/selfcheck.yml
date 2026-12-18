@@ -14,6 +14,7 @@ on:
         default: tomlkit-conformance
         type: choice
         options:
+          - backrefs-regex-preprocessor-edge-cases
           - bracex-bash-brace-expansion
           - soupsieve-css-selector-edge-cases
           - chardet-markup-sniffing-edge-cases

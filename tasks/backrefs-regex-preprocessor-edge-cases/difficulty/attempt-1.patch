@@ -1,0 +1,1388 @@
+diff --git a/backrefs/_bre_parse.py b/backrefs/_bre_parse.py
+index 5ca8bd2..2283f88 100644
+--- a/backrefs/_bre_parse.py
++++ b/backrefs/_bre_parse.py
+@@ -20,6 +20,15 @@ else:
+ 
+ __all__ = ("ReplaceTemplate", "PatternError")
+ 
++
++class _RangeError(PatternError, _re.error):
++    """Bad character range."""
++
++    def __init__(self, msg: str) -> None:
++        """Initialize."""
++
++        _re.error.__init__(self, msg)
++
+ _ASCII_LETTERS = frozenset(
+     (
+         'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm',
+@@ -36,7 +45,7 @@ _WORD = _LETTERS_UNDERSCORE | _DIGIT
+ _STANDARD_ESCAPES = frozenset(('a', 'b', 'f', 'n', 'r', 't', 'v'))
+ _CURLY_BRACKETS = frozenset(('{', '}'))
+ _PROPERTY_STRIP = frozenset((' ', '-', '_'))
+-_PROPERTY = _WORD | _DIGIT | _PROPERTY_STRIP | frozenset(('.',))
++_PROPERTY = _WORD | _DIGIT | _PROPERTY_STRIP | frozenset(('.', '&'))
+ _SCOPED_FLAGS = frozenset(('a', 'i', 'L', 'm', 'u', 's', 'x'))
+ _SCOPED_INV_FLAGS = frozenset(('i', 'm', 's', 'x'))
+ _SCOPED_END = frozenset((':', ')'))
+@@ -231,8 +240,13 @@ class _SearchParser(Generic[AnyStr]):
+ 
+         # Ensure when using POSIX form, that any property considered a compatibility property uses the POSIX form.
+         # POSIX form is not guaranteed to be different from standard form and sometimes is just an alias for standard.
+-        if brackets and p in _COMPATIBILITY_PROPERTIES:
+-            p = 'posix' + p
++        if brackets and not v:
++            negate = p.startswith('^')
++            name = p[1:] if negate else p
++            if name.startswith('is') and name[2:] in _COMPATIBILITY_PROPERTIES:
++                name = name[2:]
++            if name in _COMPATIBILITY_PROPERTIES:
++                p = ('^' if negate else '') + 'posix' + name
+ 
+         return p, v
+ 
+@@ -265,24 +279,15 @@ class _SearchParser(Generic[AnyStr]):
+         elif not in_group and t == "R":
+             current.append(self._re_line_break)
+         elif not in_group and t == "X":
+-            no_mark = self.unicode_props("^m", None, in_group=False)[0]
+-            mark = self.unicode_props("m", None, in_group=False)[0]
++            no_mark = self.unicode_props("^m", None)
++            mark = self.unicode_props("m", None)
+             current.extend(self._grapheme_cluster.format(no_mark, mark, mark))
+-        elif t == 'p':
++        elif t in ('p', 'P'):
+             prop = self.get_unicode_property(i)
+-            current.extend(self.unicode_props(prop[0], prop[1], in_group=in_group))
+-            if in_group:
+-                self.found_property = True
+-        elif t == 'P':
+-            prop = self.get_unicode_property(i)
+-            current.extend(self.unicode_props(prop[0], prop[1], in_group=in_group, negate=True))
+-            if in_group:
+-                self.found_property = True
++            current.append(self.unicode_props(prop[0], prop[1], negate=t == 'P'))
+         elif t == "N":
+             text = self.get_named_unicode(i)
+-            current.extend(self.unicode_name(text, in_group))
+-            if in_group:
+-                self.found_named_unicode = True
++            current.extend(self.unicode_name(text))
+         else:
+             current.extend(["\\", t])
+         return current
+@@ -422,91 +427,230 @@ class _SearchParser(Generic[AnyStr]):
+             current.append(t)
+         return current
+ 
++    def get_set_octal(self, c: str, i: _util.StringIter) -> tuple[str, int | None]:
++        """Get an octal escape in a character set (as Re does)."""
++
++        value = [c]
++        try:
++            for _ in range(2):
++                c = next(i)
++                if c not in _OCTAL:
++                    i.rewind(1)
++                    break
++                value.append(c)
++        except StopIteration:
++            pass
++        text = ''.join(value)
++        code = int(text, 8)
++        return '\\' + text, (code if code <= 0o377 else None)
++
++    def get_set_hex(self, i: _util.StringIter, count: int) -> str | None:
++        """Get a fixed number of hex digits."""
++
++        index = i.index
++        value = []
++        try:
++            for _ in range(count):
++                c = next(i)
++                if c.lower() not in _HEX:
++                    raise ValueError
++                value.append(c)
++        except (StopIteration, ValueError):
++            i.rewind(i.index - index)
++            return None
++        return ''.join(value)
++
++    def set_escape(self, t: str, i: _util.StringIter) -> tuple[Any, ...]:
++        """
++        Parse an escape in a character set.
++
++        Returns a token:
++
++        - `('char', code, text)`: a single character.
++        - `('class', text)`: something that is not a single character (or is invalid and passed to Re as is).
++        - `('prop', text, negated)`: a property or POSIX class.
++        """
++
++        if t in ('p', 'P'):
++            prop = self.get_unicode_property(i)
++            text, negated = self.unicode_props_parts(prop[0], prop[1], negate=t == 'P')
++            return ('prop', text, negated)
++        elif t == 'N':
++            code = ord(_util.unicode_char(self.get_named_unicode(i)))
++            return ('char', code, self.format_set_char(code))
++        elif t in _OCTAL:
++            text, value = self.get_set_octal(t, i)
++            if value is None:
++                return ('class', text)
++            return ('char', value, self.format_set_char(value))
++        elif t == 'x':
++            h = self.get_set_hex(i, 2)
++            if h is None:
++                return ('class', '\\x')
++            return ('char', int(h, 16), '\\x' + h)
++        elif t in ('u', 'U') and not self.is_bytes:
++            h = self.get_set_hex(i, 4 if t == 'u' else 8)
++            if h is None or int(h, 16) > 0x10FFFF:
++                if h is not None:
++                    i.rewind(len(h))
++                return ('class', '\\' + t)
++            return ('char', int(h, 16), '\\' + t + h)
++        elif t in _STANDARD_ESCAPES:
++            return ('char', ord(_BACK_SLASH_TRANSLATION['\\' + t]), '\\' + t)
++        elif t in _ASCII_LETTERS or t in _DIGIT:
++            # Character classes (`\w`, etc.) and invalid escapes that Re will complain about.
++            return ('class', '\\' + t)
++        return ('char', ord(t), '\\' + t)
++
++    def format_set_char(self, code: int) -> str:
++        """Format a character for use in a character set."""
++
++        if code <= 0xFF:
++            return f'\\{code:03o}'
++        return chr(code)
++
+     def char_groups(self, t: str, i: _util.StringIter) -> list[str]:
+         """Handle character groups."""
+ 
+-        current = []
+         pos = i.index - 1
+-        found = False
+-        escaped = False
+-        first = 0
+-        found_property = False
+-        self.found_property = False
+-        self.found_named_unicode = False
++        negated = False
++        tokens = []  # type: list[tuple[Any, ...]]
+ 
+         try:
++            c = next(i)
++            if c == '^':
++                negated = True
++                c = next(i)
++            first = True
+             while True:
+-                # Prevent POSIX/Unicode class from being part of a range.
+-                if self.found_property and t == '-':
+-                    current.append(_re.escape(t))
+-                    pos += 1
+-                    t = next(i)
+-                    self.found_property = False
+-                    continue
+-                else:
+-                    self.found_property = False
+-
+-                if not escaped and t == "\\":
+-                    escaped = True
+-                elif escaped:
+-                    escaped = False
+-                    idx = len(current) - 1
+-                    current.extend(self.reference(t, i, True))
+-                    if self.found_property:
+-                        # Prevent Unicode class from being part of a range.
+-                        if idx >= 0 and current[idx] == '-':
+-                            current[idx] = _re.escape('-')
+-                        found_property = True
+-                elif t == "[" and not found:
+-                    found = True
+-                    first = pos
+-                    current.append(t)
+-                elif t == "[":
++                if c == ']' and not first:
++                    break
++                if c == '\\':
++                    tokens.append(self.set_escape(next(i), i))
++                elif c == '-':
++                    tokens.append(('hyphen',))
++                elif c == '[':
+                     index = i.index
+                     try:
+                         prop = self.get_unicode_property(i, True)  # type: tuple[str, str] | None
+-                    except Exception:
++                    except PatternError:
+                         prop = None
+                         i.rewind(i.index - index)
+                     if prop is not None:
+-                        value = self.unicode_props(prop[0], prop[1], in_group=True)
+-                        if current[-1] == '-':
+-                            current[-1] = _re.escape('-')
+-                        current.extend(value)
+-                        found_property = True
+-                        pos = i.index - 2
++                        text, neg = self.unicode_props_parts(prop[0], prop[1])
++                        tokens.append(('prop', text, neg))
+                     else:
+-                        current.append(t)
+-                elif t == "^" and found and (pos == first + 1):
+-                    first = pos
+-                    current.append(t)
+-                elif t == "]" and found and (pos != first + 1):
+-                    found = False
+-                    current.append(t)
+-                    break
++                        tokens.append(('char', ord(c), c))
++                elif c == '^':
++                    tokens.append(('char', ord(c), '\\' + c))
+                 else:
+-                    current.append(t)
+-                pos += 1
+-                t = next(i)
++                    tokens.append(('char', ord(c), c))
++                first = False
++                c = next(i)
+         except StopIteration as e:
+             raise PatternError(f"Missing ']', unterminated character set at position {pos}") from e
+ 
+-        # Handle properties that return an empty string.
+-        # This will occur when a property's values exceed
+-        # either the Unicode char limit on a narrow system,
+-        # or the ASCII limit in a byte string pattern.
+-        if found_property or self.found_named_unicode:
+-            temp = "".join(current)
+-            if temp == '[]':
+-                # We specified some properties, but they are all
+-                # out of reach.  Therefore we can match nothing.
+-                current = ['(?!)']
+-            elif temp == '[^]':
+-                current = [f'[{_uniprops.ASCII_RANGE if self.is_bytes else _uniprops.UNICODE_RANGE}]']
+-            else:
+-                current = [temp]
++        return [self.build_char_group(tokens, negated)]
+ 
+-        return current
++    def build_char_group(self, tokens: list[tuple[Any, ...]], negated: bool) -> str:
++        """Build the character set from the parsed tokens."""
++
++        positive = []  # type: list[str]
++        negatives = []  # type: list[str]
++        any_range = _uniprops.ASCII_RANGE if self.is_bytes else _uniprops.UNICODE_RANGE
++        count = len(tokens)
++        index = 0
++
++        def is_char(tk: tuple[Any, ...]) -> bool:
++            return tk[0] in ('char', 'hyphen')
++
++        def char_info(tk: tuple[Any, ...]) -> tuple[int, str]:
++            return (0x2d, '\\-') if tk[0] == 'hyphen' else (tk[1], tk[2])
++
++        while index < count:
++            tk = tokens[index]
++            kind = tk[0]
++
++            if kind == 'prop':
++                if tk[2]:
++                    if tk[1]:
++                        negatives.append(tk[1])
++                    else:
++                        # The complement of nothing is everything.
++                        positive.append(any_range)
++                else:
++                    positive.append(tk[1])
++                index += 1
++                continue
++
++            # Is this the start of a range?
++            is_range = (
++                index + 2 < count and
++                tokens[index + 1][0] == 'hyphen' and
++                # A hyphen right after a property is always a literal.
++                (kind != 'hyphen' or index == 0 or tokens[index - 1][0] != 'prop') and
++                tokens[index + 2][0] != 'prop'
++            )
++            if kind == 'hyphen' and not is_range:
++                positive.append('\\-')
++                index += 1
++                continue
++            if not is_range:
++                if kind == 'char':
++                    if not (self.is_bytes and tk[1] > 0xFF):
++                        positive.append(tk[2])
++                else:
++                    positive.append(tk[1])
++                index += 1
++                continue
++
++            end = tokens[index + 2]
++            if not is_char(tk) or not is_char(end):
++                # Not a valid range, let Re handle it as it sees fit
++                positive.append(tk[1] if kind == 'class' else char_info(tk)[1])
++                positive.append('-')
++                positive.append(end[1] if end[0] == 'class' else char_info(end)[1])
++                index += 3
++                continue
++
++            lo, lo_text = char_info(tk)
++            hi, hi_text = char_info(end)
++            if self.is_bytes and hi > 0xFF:
++                if lo > 0xFF:
++                    if lo > hi:
++                        raise _RangeError(
++                            f'bad character range {chr(lo)}-{chr(hi)}'
++                        )
++                    # Matches nothing in a byte string
++                else:
++                    positive.append(f'{lo_text}-\\377')
++            elif self.is_bytes and lo > 0xFF:
++                raise _RangeError(f'bad character range {chr(lo)}-{chr(hi)}')
++            else:
++                positive.append(f'{lo_text}-{hi_text}')
++            index += 3
++
++        pos = ''.join(positive)
++
++        if not negated:
++            if not negatives:
++                return f'[{pos}]' if pos else '(?!)'
++            branches = [f'[{pos}]'] if pos else []
++            for n in negatives:
++                branches.append(f'[^{n}]')
++            if len(branches) == 1:
++                return branches[0]
++            return '(?:{})'.format('|'.join(branches))
++
++        if not negatives:
++            return f'[^{pos}]' if pos else f'[{any_range}]'
++        parts = [f'(?![{pos}])'] if pos else []
++        for n in negatives[:-1]:
++            parts.append(f'(?=[{n}])')
++        parts.append(f'[{negatives[-1]}]')
++        if len(parts) == 1:
++            return parts[0]
++        return '(?:{})'.format(''.join(parts))
+ 
+     def normal(self, t: str, i: _util.StringIter) -> list[str]:
+         """Handle normal chars."""
+@@ -529,36 +673,27 @@ class _SearchParser(Generic[AnyStr]):
+             current.append(t)
+         return current
+ 
+-    def unicode_name(self, name: str, in_group: bool = False) -> list[str]:
++    def unicode_name(self, name: str) -> list[str]:
+         """Insert Unicode value by its name."""
+ 
+         value = ord(_util.unicode_char(name))
+         if self.is_bytes and value > 0xFF:
+-            if not in_group:
+-                return ['(?!)']
+-            else:
+-                return ['']
+-        return [f'\\{value:03o}' if value <= 0xFF else chr(value)]
++            return ['(?!)']
++        return [f'\\{value:03o}' if value <= 0xFF else _re.escape(chr(value))]
+ 
+-    def unicode_props(
++    def unicode_props_parts(
+         self,
+         props: str,
+         prop_value: str | None,
+-        in_group: bool = False,
+         negate: bool = False
+-    ) -> list[str]:
++    ) -> tuple[str, bool]:
+         """
+-        Insert Unicode properties.
++        Get the characters of the positive form of the Unicode property and whether it is negated.
+ 
+         Unicode properties are very forgiving.
+         Case doesn't matter and `[ -_]` will be stripped out.
+         """
+ 
+-        if props.startswith("^"):
+-            if negate:
+-                props = props[1:]
+-        elif negate:
+-            props = '^' + props
+         if not prop_value and prop_value is not None:
+             prop_value = None
+ 
+@@ -569,14 +704,21 @@ class _SearchParser(Generic[AnyStr]):
+         else:
+             mode = _uniprops.MODE_UNICODE
+ 
+-        v = _uniprops.get_unicode_property(props, prop_value, mode)
+-        if not in_group:
+-            if not v:
+-                v = f'^{_uniprops.ASCII_RANGE if self.is_bytes else _uniprops.UNICODE_RANGE}'
+-            v = f"[{v}]"
+-        properties = [v]
++        v, negated = _uniprops.get_unicode_property_parts(props, prop_value, mode)
++        return v, negated != negate
+ 
+-        return properties
++    def unicode_props(
++        self,
++        props: str,
++        prop_value: str | None,
++        negate: bool = False
++    ) -> str:
++        """Insert Unicode properties (outside of a character set)."""
++
++        v, negated = self.unicode_props_parts(props, prop_value, negate)
++        if not v and not negated:
++            return f'[^{_uniprops.ASCII_RANGE if self.is_bytes else _uniprops.UNICODE_RANGE}]'
++        return self.build_char_group([('prop', v, negated)], False)
+ 
+     def main_group(self, i: _util.StringIter) -> list[str]:
+         """The main group: group 0."""
+@@ -638,6 +780,20 @@ class _ReplaceParser(Generic[AnyStr]):
+         self.auto_index = 0
+         self.is_bytes = isinstance(self._original, bytes)
+ 
++    def is_name_start(self, c: str) -> bool:
++        """Check if character can start a group name."""
++
++        if self.is_bytes and not c.isascii():
++            return False
++        return c in _LETTERS_UNDERSCORE or (not c.isascii() and c.isidentifier())
++
++    def is_name_char(self, c: str) -> bool:
++        """Check if character can be part of a group name."""
++
++        if self.is_bytes and not c.isascii():
++            return False
++        return c in _WORD or (not c.isascii() and ('_' + c).isidentifier())
++
+     def parse_format_index(self, text: str) -> int | str:
+         """Parse format index."""
+ 
+@@ -671,11 +827,11 @@ class _ReplaceParser(Generic[AnyStr]):
+             else:
+                 # Field
+                 temp = []  # type: list[str]
+-                if c in _LETTERS_UNDERSCORE:
++                if self.is_name_start(c):
+                     # Handle name
+                     temp.append(c)
+                     c = self.format_next(i)
+-                    while c in _WORD:
++                    while self.is_name_char(c):
+                         temp.append(c)
+                         c = self.format_next(i)
+                 elif c in _DIGIT:
+@@ -832,8 +988,8 @@ class _ReplaceParser(Generic[AnyStr]):
+                     if c != '0':
+                         break
+                     value.append(c)
++                    zero_count += 1
+                     c = next(i)
+-            zero_count = len(value)
+             if zero_count < 3:
+                 for _ in range(3 - zero_count):
+                     if c not in _OCTAL:
+@@ -1010,11 +1166,11 @@ class _ReplaceParser(Generic[AnyStr]):
+                     value.append(c)
+                     c = next(i)
+                 value.append(c)
+-            elif c in _LETTERS_UNDERSCORE:
++            elif self.is_name_start(c):
+                 value.append(c)
+                 c = next(i)
+                 while c != '>':
+-                    if c not in _WORD:
++                    if not self.is_name_char(c):
+                         raise PatternError(f"Bad character in group name at {i.index - 1}!")
+                     value.append(c)
+                     c = next(i)
+diff --git a/backrefs/_bregex_parse.py b/backrefs/_bregex_parse.py
+index 68008c0..fcca77b 100644
+--- a/backrefs/_bregex_parse.py
++++ b/backrefs/_bregex_parse.py
+@@ -42,6 +42,14 @@ _SCOPED_END = frozenset((':', ')'))
+ 
+ _CURLY_BRACKETS_ORD = frozenset((0x7b, 0x7d))
+ 
++# Character set parsing (mirrors Regex)
++_SET_OPS = frozenset(("||", "~~", "&&", "--"))
++_PROPERTY_NAME_PART = _ASCII_LETTERS | _DIGIT | frozenset(" &_-.")
++_PROPERTY_VALUE_PART = _ASCII_LETTERS | _DIGIT | frozenset(" &_-./")
++_NAMED_CHAR_PART = _ASCII_LETTERS | _DIGIT | frozenset(" -")
++_HEX_ESCAPES = {"x": 2, "u": 4, "U": 8}
++_CHARSET_ESCAPES = frozenset(('d', 'D', 'h', 's', 'S', 'w', 'W'))
++
+ # Case upper or lower
+ _UPPER = 1
+ _LOWER = 2
+@@ -167,37 +175,6 @@ class _SearchParser(Generic[AnyStr]):
+             current.extend(["\\", t])
+         return current
+ 
+-    def get_posix(self, i: _util.StringIter) -> str | None:
+-        """Get POSIX."""
+-
+-        index = i.index
+-        value = ['[']
+-        try:
+-            c = next(i)
+-            if c != ':':
+-                raise PatternError('Not a valid property!')
+-            else:
+-                value.append(c)
+-                c = next(i)
+-                if c == '^':
+-                    value.append(c)
+-                    c = next(i)
+-                while c != ':':
+-                    if c not in _PROPERTY:
+-                        raise PatternError('Not a valid property!')
+-                    if c not in _PROPERTY_STRIP:
+-                        value.append(c)
+-                    c = next(i)
+-                value.append(c)
+-                c = next(i)
+-                if c != ']' or not value:
+-                    raise PatternError('Unmatched ]')
+-                value.append(c)
+-        except Exception:
+-            i.rewind(i.index - index)
+-            value = []
+-        return ''.join(value) if value else None
+-
+     def get_comments(self, i: _util.StringIter) -> str | None:
+         """Get comments."""
+ 
+@@ -343,68 +320,151 @@ class _SearchParser(Generic[AnyStr]):
+         return current
+ 
+     def char_groups(self, t: str, i: _util.StringIter) -> list[str]:
+-        """Handle character groups."""
++        """
++        Handle character groups.
+ 
+-        current = []
+-        pos = i.index - 1
+-        found = 0
+-        sub_first = 0
+-        escaped = False
+-        first = 0
++        Find the end of the character set exactly where Regex would find it.
++        The set's content is passed through untouched.
++        """
+ 
++        text = i.string
++        start = i.index - 1
++        p = i.index
+         try:
+-            while True:
+-                if not escaped and t == "\\":
+-                    escaped = True
+-                elif escaped:
+-                    escaped = False
+-                    current.extend(self.reference(t, i, True))
+-                elif t == "[" and not found:
+-                    found += 1
+-                    first = pos
+-                    current.append(t)
+-                elif t == "[" and found and self.version == _regex.V1:
+-                    # Start of sub char set found
+-                    posix = None if self.is_bytes else self.get_posix(i)
+-                    if posix:
+-                        current.append(posix)
+-                        pos = i.index - 2
+-                    else:
+-                        found += 1
+-                        sub_first = pos
+-                        current.append(t)
+-                elif t == "[":
+-                    posix = None if self.is_bytes else self.get_posix(i)
+-                    if posix:
+-                        current.append(posix)
+-                        pos = i.index - 2
+-                    else:
+-                        current.append(t)
+-                elif t == "^" and found == 1 and (pos == first + 1):
+-                    # Found ^ at start of first char set; adjust 1st char position
+-                    current.append(t)
+-                    first = pos
+-                elif self.version == _regex.V1 and t == "^" and found > 1 and (pos == sub_first + 1):
+-                    # Found ^ at start of sub char set; adjust 1st char sub position
+-                    current.append(t)
+-                    sub_first = pos
+-                elif t == "]" and found == 1 and (pos != first + 1):
+-                    # First char set closed; log range
+-                    current.append(t)
+-                    found = 0
+-                    break
+-                elif self.version == _regex.V1 and t == "]" and found > 1 and (pos != sub_first + 1):
+-                    # Sub char set closed; decrement depth counter
+-                    found -= 1
+-                    current.append(t)
+-                else:
+-                    current.append(t)
+-                pos += 1
+-                t = next(i)
+-        except StopIteration as e:
+-            raise PatternError(f"Missing ']', unterminated character set at position {pos}") from e
+-
+-        return current
++            if text.startswith('^', p):
++                p += 1
++            p = self._set_union(text, p)
++            if not text.startswith(']', p):
++                raise IndexError
++            p += 1
++        except IndexError as e:
++            raise PatternError(f"Missing ']', unterminated character set at position {start}") from e
++
++        i.advance(p - i.index)
++        return [text[start:p]]
++
++    def _set_union(self, text: str, p: int) -> int:
++        """Parse set members separated by set operators (V1)."""
++
++        p = self._set_imp_union(text, p)
++        if self.version == _regex.V1:
++            while text[p:p + 2] in _SET_OPS:
++                p = self._set_imp_union(text, p + 2)
++        return p
++
++    def _set_imp_union(self, text: str, p: int) -> int:
++        """Parse an implicit union of set members."""
++
++        p = self._set_member(text, p)
++        while True:
++            if text.startswith(']', p):
++                break
++            if self.version == _regex.V1 and text[p:p + 2] in _SET_OPS:
++                break
++            p = self._set_member(text, p)
++        return p
++
++    def _set_member(self, text: str, p: int) -> int:
++        """Parse a set member (an item or a range)."""
++
++        p, is_char = self._set_item(text, p)
++        if not is_char or not text.startswith('-', p):
++            return p
++        q = p + 1
++        if self.version == _regex.V1 and text.startswith('-', q):
++            # Set difference operator
++            return p
++        if text.startswith(']', q):
++            return q
++        q = self._set_item(text, q)[0]
++        return q
++
++    def _set_item(self, text: str, p: int) -> tuple[int, bool]:
++        """Parse a set item, returning the position after it and whether it is a single character."""
++
++        if p >= len(text):
++            raise IndexError
++
++        if text[p] == '\\':
++            return self._set_escape(text, p + 1)
++
++        if text.startswith('[:', p):
++            q = self._posix_class(text, p + 2)
++            if q is not None:
++                return q, False
++
++        if self.version == _regex.V1 and text[p] == '[':
++            p += 1
++            if text.startswith('^', p):
++                p += 1
++            p = self._set_union(text, p)
++            if not text.startswith(']', p):
++                raise IndexError
++            return p + 1, False
++
++        return p + 1, True
++
++    def _property_name(self, text: str, p: int) -> int:
++        """Parse a property name which may be qualified."""
++
++        while p < len(text) and text[p] in _PROPERTY_NAME_PART:
++            p += 1
++        if p < len(text) and text[p] in ':=':
++            q = p + 1
++            while q < len(text) and text[q] in _PROPERTY_VALUE_PART:
++                q += 1
++            if text[p + 1:q].strip():
++                p = q
++        return p
++
++    def _posix_class(self, text: str, p: int) -> int | None:
++        """Parse a POSIX class (after `[:`)."""
++
++        if text.startswith('^', p):
++            p += 1
++        p = self._property_name(text, p)
++        if text.startswith(':]', p):
++            return p + 2
++        return None
++
++    def _set_escape(self, text: str, p: int) -> tuple[int, bool]:
++        """Parse an escape in a set."""
++
++        if p >= len(text):
++            raise IndexError
++
++        c = text[p]
++        p += 1
++        if c in _HEX_ESCAPES:
++            return p + _HEX_ESCAPES[c], True
++        elif c == 'N':
++            if text.startswith('{', p):
++                q = p + 1
++                while q < len(text) and text[q] in _NAMED_CHAR_PART:
++                    q += 1
++                if text.startswith('}', q):
++                    return q + 1, True
++            return p, True
++        elif c in ('p', 'P'):
++            if text.startswith('{', p):
++                q = p + 1
++                if text.startswith('^', q):
++                    q += 1
++                q = self._property_name(text, q)
++                if text.startswith('}', q):
++                    return q + 1, False
++            elif p < len(text) and text[p] in 'CLMNPSZ':
++                return p + 1, False
++            return p, True
++        elif c in _CHARSET_ESCAPES:
++            return p, False
++        elif c in _DIGIT:
++            count = 0
++            while count < 2 and p < len(text) and text[p] in _OCTAL:
++                p += 1
++                count += 1
++            return p, True
++        return p, True
+ 
+     def normal(self, t: str, i: _util.StringIter) -> list[str]:
+         """Handle normal chars."""
+@@ -482,6 +542,16 @@ class _ReplaceParser(Generic[AnyStr]):
+         self.auto_index = 0
+         self.is_bytes = isinstance(self._original, bytes)
+ 
++    def is_name_start(self, c: str) -> bool:
++        """Check if character can start a group name."""
++
++        return c in _LETTERS_UNDERSCORE or (not c.isascii() and c.isidentifier())
++
++    def is_name_char(self, c: str) -> bool:
++        """Check if character can be part of a group name."""
++
++        return c in _WORD or (not c.isascii() and ('_' + c).isidentifier())
++
+     def parse_format_index(self, text: str) -> int | str:
+         """Parse format index."""
+ 
+@@ -515,11 +585,11 @@ class _ReplaceParser(Generic[AnyStr]):
+             else:
+                 # Field
+                 temp = []  # type: list[str]
+-                if c in _LETTERS_UNDERSCORE:
++                if self.is_name_start(c):
+                     # Handle name
+                     temp.append(c)
+                     c = self.format_next(i)
+-                    while c in _WORD:
++                    while self.is_name_char(c):
+                         temp.append(c)
+                         c = self.format_next(i)
+                 elif c in _DIGIT:
+@@ -676,8 +746,8 @@ class _ReplaceParser(Generic[AnyStr]):
+                     if c != '0':
+                         break
+                     value.append(c)
++                    zero_count += 1
+                     c = next(i)
+-            zero_count = len(value)
+             if zero_count < 3:
+                 for _ in range(3 - zero_count):
+                     if c not in _OCTAL:
+@@ -854,11 +924,11 @@ class _ReplaceParser(Generic[AnyStr]):
+                     value.append(c)
+                     c = next(i)
+                 value.append(c)
+-            elif c in _LETTERS_UNDERSCORE:
++            elif self.is_name_start(c):
+                 value.append(c)
+                 c = next(i)
+                 while c != '>':
+-                    if c not in _WORD:
++                    if not self.is_name_char(c):
+                         raise PatternError(f"Bad character in group name at {i.index - 1}!")
+                     value.append(c)
+                     c = next(i)
+diff --git a/backrefs/bre.py b/backrefs/bre.py
+index 1505eee..a5be53d 100644
+--- a/backrefs/bre.py
++++ b/backrefs/bre.py
+@@ -267,7 +267,8 @@ class Bre(_util.Immutable, Generic[AnyStr]):
+         if isinstance(template, ReplaceTemplate):
+             if use_format != template.use_format:
+                 raise ValueError("Compiled replace cannot be a format object!")
+-        elif isinstance(template, ReplaceTemplate) or (isinstance(template, (str, bytes)) and self.auto_compile):
++            return self.compile(template)
++        elif isinstance(template, (str, bytes)) and self.auto_compile:
+             return self.compile(template, (FORMAT if use_format and not isinstance(template, ReplaceTemplate) else 0))
+         elif isinstance(template, (str, bytes)) and use_format:
+             # Reject an attempt to run format replace when auto-compiling
+diff --git a/backrefs/bregex.py b/backrefs/bregex.py
+index a1d45fa..6784e17 100644
+--- a/backrefs/bregex.py
++++ b/backrefs/bregex.py
+@@ -282,7 +282,8 @@ class Bregex(_util.Immutable, Generic[AnyStr]):
+         if isinstance(template, ReplaceTemplate):
+             if use_format != template.use_format:
+                 raise ValueError("Compiled replace cannot be a format object!")
+-        elif isinstance(template, ReplaceTemplate) or (isinstance(template, (str, bytes)) and self.auto_compile):
++            return self.compile(template)
++        elif isinstance(template, (str, bytes)) and self.auto_compile:
+             return self.compile(template, (FORMAT if use_format and not isinstance(template, ReplaceTemplate) else 0))
+         elif isinstance(template, (str, bytes)) and use_format:
+             # Reject an attempt to run format replace when auto-compiling
+diff --git a/backrefs/uniprops/__init__.py b/backrefs/uniprops/__init__.py
+index d4c3479..c38436b 100644
+--- a/backrefs/uniprops/__init__.py
++++ b/backrefs/uniprops/__init__.py
+@@ -32,6 +32,9 @@ def get_gc_property(value: str, mode: int = MODE_UNICODE) -> str:
+     else:
+         negate = False
+ 
++    # `L&` is the short form of `LC` (`Cased_Letter`)
++    if value == 'l&':
++        value = 'lc'
+     value = alias.unicode_alias['generalcategory'].get(value, value)
+     is_binary = mode == MODE_ASCII
+ 
+@@ -487,10 +490,12 @@ def get_vertical_orientation_property(value: str, mode: int = MODE_UNICODE) -> s
+ 
+ 
+ def get_is_property(value: str, mode: int = MODE_UNICODE) -> str:
+-    """Get shortcut for `SC` or `Binary` property."""
++    """
++    Get a property with an initial `Is`.
+ 
+-    from .unidata import scriptextensions as scx
+-    from .unidata import binary
++    UAX #44 allows an initial `Is` before General Category values, scripts,
++    and binary properties.
++    """
+ 
+     if value.startswith('^'):
+         prefix = value[1:3]
+@@ -501,21 +506,18 @@ def get_is_property(value: str, mode: int = MODE_UNICODE) -> str:
+         temp = value[2:]
+         negate = ''
+ 
+-    if prefix != 'is':
++    if prefix != 'is' or not temp:
+         raise ValueError("Does not start with 'is'!")
+ 
+-    script_obj = scx.ascii_script_extensions if mode != MODE_UNICODE else scx.unicode_script_extensions
+-    bin_obj = binary.ascii_binary if mode != MODE_UNICODE else binary.unicode_binary
++    value = negate + temp
+ 
+-    value = negate + alias.unicode_alias['script'].get(temp, temp)
+-
+-    if value not in script_obj:
+-        value = negate + alias.unicode_alias['binary'].get(temp, temp)
+-        obj = bin_obj
+-    else:
+-        obj = script_obj
++    for func in (get_gc_property, get_script_extension_property, get_binary_property):
++        try:
++            return func(value, mode)
++        except Exception:
++            pass
+ 
+-    return fmt_string(obj[value], mode == MODE_ASCII)
++    raise ValueError(f"'{value}' is not a valid property")
+ 
+ 
+ def get_in_property(value: str, mode: int = MODE_UNICODE) -> str:
+@@ -541,96 +543,155 @@ def get_in_property(value: str, mode: int = MODE_UNICODE) -> str:
+     return fmt_string(obj[value], mode == MODE_ASCII)
+ 
+ 
++_ENUM_PROPERTIES = frozenset(
++    (
++        'generalcategory', 'script', 'scriptextensions', 'block', 'bidiclass', 'bidipairedbrackettype',
++        'age', 'eastasianwidth', 'indicpositionalcategory', 'indicsyllabiccategory', 'hangulsyllabletype',
++        'decompositiontype', 'canonicalcombiningclass', 'numerictype', 'numericvalue', 'joiningtype',
++        'joininggroup', 'graphemeclusterbreak', 'linebreak', 'sentencebreak', 'wordbreak', 'nfcquickcheck',
++        'nfdquickcheck', 'nfkcquickcheck', 'nfkdquickcheck', 'verticalorientation'
++    )
++)
++
++_BINARY_TRUE = ('y', 'yes', 't', 'true')
++_BINARY_FALSE = ('n', 'no', 'f', 'false')
++
++
+ def _is_binary(name: str) -> bool:
+-    """Check if name is an enum (not a binary) property."""
++    """Check if name is a binary (not an enum) property."""
+ 
+     from .unidata import binary as prop_table
+ 
+     return name in prop_table.unicode_binary or name in alias.unicode_alias['binary']
+ 
+ 
++def _is_enum(name: str) -> bool:
++    """Check if name is an enum property."""
++
++    return alias.unicode_alias['_'].get(name, name) in _ENUM_PROPERTIES
++
++
++def _normalize_name(name: str) -> str:
++    """Strip an optional initial `Is` from a property name if the name is not otherwise valid."""
++
++    if not _is_binary(name) and not _is_enum(name) and name.startswith('is'):
++        temp = name[2:]
++        if _is_binary(temp) or _is_enum(temp):
++            return temp
++    return name
++
++
++def _get_enum_property(name: str, value: str, mode: int) -> str:
++    """Get the enum property value."""
++
++    if name == 'generalcategory':
++        return get_gc_property(value, mode)
++    elif name == 'script':
++        return get_script_property(value, mode)
++    elif name == 'scriptextensions':
++        return get_script_extension_property(value, mode)
++    elif name == 'block':
++        return get_block_property(value, mode)
++    elif name == 'bidiclass':
++        return get_bidi_property(value, mode)
++    elif name == 'bidipairedbrackettype':
++        return get_bidi_paired_bracket_type_property(value, mode)
++    elif name == 'age':
++        return get_age_property(value, mode)
++    elif name == 'eastasianwidth':
++        return get_east_asian_width_property(value, mode)
++    elif name == 'indicpositionalcategory':
++        return get_indic_positional_category_property(value, mode)
++    elif name == 'indicsyllabiccategory':
++        return get_indic_syllabic_category_property(value, mode)
++    elif name == 'hangulsyllabletype':
++        return get_hangul_syllable_type_property(value, mode)
++    elif name == 'decompositiontype':
++        return get_decomposition_type_property(value, mode)
++    elif name == 'canonicalcombiningclass':
++        return get_canonical_combining_class_property(value, mode)
++    elif name == 'numerictype':
++        return get_numeric_type_property(value, mode)
++    elif name == 'numericvalue':
++        return get_numeric_value_property(value, mode)
++    elif name == 'joiningtype':
++        return get_joining_type_property(value, mode)
++    elif name == 'joininggroup':
++        return get_joining_group_property(value, mode)
++    elif name == 'graphemeclusterbreak':
++        return get_grapheme_cluster_break_property(value, mode)
++    elif name == 'linebreak':
++        return get_line_break_property(value, mode)
++    elif name == 'sentencebreak':
++        return get_sentence_break_property(value, mode)
++    elif name == 'wordbreak':
++        return get_word_break_property(value, mode)
++    elif name == 'nfcquickcheck':
++        return get_nfc_quick_check_property(value, mode)
++    elif name == 'nfdquickcheck':
++        return get_nfd_quick_check_property(value, mode)
++    elif name == 'nfkcquickcheck':
++        return get_nfkc_quick_check_property(value, mode)
++    elif name == 'nfkdquickcheck':
++        return get_nfkd_quick_check_property(value, mode)
++    elif name == 'verticalorientation':
++        return get_vertical_orientation_property(value, mode)
++    raise ValueError(f"'{name}' does not have a valid property name")
++
++
++def get_unicode_property_parts(prop: str, value: str | None = None, mode: int = MODE_UNICODE) -> tuple[str, bool]:
++    """
++    Retrieve the positive form of a Unicode property and whether it is negated.
++
++    The returned characters are always those of the positive form of the property.
++    The boolean indicates whether the requested property is the complement of those characters.
++    """
++
++    negate = prop.startswith('^')
++    if negate:
++        prop = prop[1:]
++
++    if value is not None:
++        name = _normalize_name(prop)
++        if _is_binary(name):
++            if value in _BINARY_FALSE:
++                negate = not negate
++            elif value not in _BINARY_TRUE:
++                raise ValueError(f"'{value}' is not a valid value for the binary property '{prop}'")
++            return get_binary_property(name, mode), negate
++
++    return get_unicode_property(prop, value, mode), negate
++
++
+ def get_unicode_property(prop: str, value: str | None = None, mode: int = MODE_UNICODE) -> str:
+     """Retrieve the Unicode category from the table."""
+ 
+     if value is not None:
+ 
+         negate = prop.startswith('^')
++        name = _normalize_name(prop[1:] if negate else prop)
+ 
+         # Normalize binary true/false input so we can handle it properly
+-        if _is_binary(prop):
+-            name = prop[1:] if negate else prop
+-
+-            if value in ('n', 'no', 'f', 'false'):
++        if _is_binary(name):
++            if value in _BINARY_FALSE:
+                 negate = not negate
+-            elif value not in ('y', 'yes', 't', 'true'):
++            elif value not in _BINARY_TRUE:
+                 raise ValueError(f"'{value}' is not a valid value for the binary property '{prop}'")
+ 
+             return get_binary_property('^' + name if negate else name, mode)
+-        else:
+-            if negate:
+-                value = '^' + value
+-                name = prop[1:]
+-            else:
+-                name = prop
+ 
+         name = alias.unicode_alias['_'].get(name, name)
+-        try:
+-            if name == 'generalcategory':
+-                return get_gc_property(value, mode)
+-            elif name == 'script':
+-                return get_script_property(value, mode)
+-            elif name == 'scriptextensions':
+-                return get_script_extension_property(value, mode)
+-            elif name == 'block':
+-                return get_block_property(value, mode)
+-            elif name == 'bidiclass':
+-                return get_bidi_property(value, mode)
+-            elif name == 'bidipairedbrackettype':
+-                return get_bidi_paired_bracket_type_property(value, mode)
+-            elif name == 'age':
+-                return get_age_property(value, mode)
+-            elif name == 'eastasianwidth':
+-                return get_east_asian_width_property(value, mode)
+-            elif name == 'indicpositionalcategory':
+-                return get_indic_positional_category_property(value, mode)
+-            elif name == 'indicsyllabiccategory':
+-                return get_indic_syllabic_category_property(value, mode)
+-            elif name == 'hangulsyllabletype':
+-                return get_hangul_syllable_type_property(value, mode)
+-            elif name == 'decompositiontype':
+-                return get_decomposition_type_property(value, mode)
+-            elif name == 'canonicalcombiningclass':
+-                return get_canonical_combining_class_property(value, mode)
+-            elif name == 'numerictype':
+-                return get_numeric_type_property(value, mode)
+-            elif name == 'numericvalue':
+-                return get_numeric_value_property(value, mode)
+-            elif name == 'joiningtype':
+-                return get_joining_type_property(value, mode)
+-            elif name == 'joininggroup':
+-                return get_joining_group_property(value, mode)
+-            elif name == 'graphemeclusterbreak':
+-                return get_grapheme_cluster_break_property(value, mode)
+-            elif name == 'linebreak':
+-                return get_line_break_property(value, mode)
+-            elif name == 'sentencebreak':
+-                return get_sentence_break_property(value, mode)
+-            elif name == 'wordbreak':
+-                return get_word_break_property(value, mode)
+-            elif name == 'nfcquickcheck':
+-                return get_nfc_quick_check_property(value, mode)
+-            elif name == 'nfdquickcheck':
+-                return get_nfd_quick_check_property(value, mode)
+-            elif name == 'nfkcquickcheck':
+-                return get_nfkc_quick_check_property(value, mode)
+-            elif name == 'nfkdquickcheck':
+-                return get_nfkd_quick_check_property(value, mode)
+-            elif name == 'verticalorientation':
+-                return get_vertical_orientation_property(value, mode)
+-            else:
+-                raise ValueError(f"'{prop}={value}' does not have a valid property name")
+-        except Exception as e:
+-            raise ValueError(f"'{prop}={value}' does not appear to be a valid property") from e
++        values = [value]
++        if value.startswith('is') and len(value) > 2:
++            values.append(value[2:])
++        error = None  # type: Exception | None
++        for v in values:
++            try:
++                return _get_enum_property(name, '^' + v if negate else v, mode)
++            except Exception as e:
++                if error is None:
++                    error = e
++        raise ValueError(f"'{prop}={value}' does not appear to be a valid property") from error
+ 
+     try:
+         return get_gc_property(prop, mode)
+diff --git a/backrefs/util.py b/backrefs/util.py
+index c523911..422ce7a 100644
+--- a/backrefs/util.py
++++ b/backrefs/util.py
+@@ -28,9 +28,13 @@ def unicode_char(name: str) -> str:
+     """Unicode character by its official name, raising our pattern error when no character has it."""
+ 
+     try:
+-        return _unicodedata.lookup(name)
++        char = _unicodedata.lookup(name)
+     except KeyError as e:
+         raise PatternError(f"Undefined Unicode character name {name!r}!") from e
++    if len(char) != 1:
++        # Named sequences are not names of a single character.
++        raise PatternError(f"Undefined Unicode character name {name!r}!")
++    return char
+ 
+ 
+ class StringIter:
+@@ -58,6 +62,17 @@ class StringIter:
+ 
+         return self._index
+ 
++    @property
++    def string(self) -> str:
++        """Get the string being iterated."""
++
++        return self._string
++
++    def advance(self, count: int) -> None:
++        """Advance index."""
++
++        self._index = min(self._index + count, len(self._string))
++
+     def rewind(self, count: int) -> None:
+         """Rewind index."""
+ 
+diff --git a/tests/test_bre.py b/tests/test_bre.py
+index 28e770e..98cceff 100644
+--- a/tests/test_bre.py
++++ b/tests/test_bre.py
+@@ -2584,3 +2584,134 @@ def test_matching_compiled_replacement(method, auto_compile):
+     if method in ('subn', 'subfn'):
+         expected = (expected, 1)
+     assert getattr(target, method)(replacement, text) == expected
++
++
++@pytest.mark.parametrize('method', ['sub', 'subn', 'subf', 'subfn'])
++@pytest.mark.parametrize('auto_compile', [False, True])
++def test_mismatched_compiled_replacement(method, auto_compile):
++    """Templates compiled from a different pattern are rejected."""
++
++    fmt = method in ('subf', 'subfn')
++    other = bre.compile('b').compile('{0}' if fmt else 'x', bre.FORMAT if fmt else 0)
++    target = bre.compile('a', auto_compile=auto_compile)
++    with pytest.raises(ValueError):
++        getattr(target, method)(other, 'a')
++
++
++def _complement_check(pos, neg, flags, chars):
++    p = bre.compile(pos, flags)
++    n = bre.compile(neg, flags)
++    return [c for c in chars if bool(p.fullmatch(c)) == bool(n.fullmatch(c))]
++
++
++_STR_CHARS = [chr(c) for c in list(range(0x2000)) + [0x10400, 0x10428, 0x10FFFF]]
++_BYTE_CHARS = [bytes([c]) for c in range(256)]
++
++
++@pytest.mark.parametrize('flags', [0, re.I, re.A, re.A | re.I])
++@pytest.mark.parametrize(
++    'pos,neg',
++    [
++        (r'\p{Lu}', r'\P{Lu}'),
++        (r'\p{Lu}', r'\p{^Lu}'),
++        (r'\pL', r'\PL'),
++        (r'[[:upper:]]', r'[[:^upper:]]'),
++        (r'[\p{Lu}]', r'[^\p{Lu}]'),
++        (r'[a\p{Lu}]', r'[^a\p{Lu}]'),
++        (r'[A\P{Lu}]', r'[^A\P{Lu}]'),
++        (r'[\P{Lu}\P{Ll}5]', r'[^\P{Lu}\P{Ll}5]'),
++        (r'[[:digit:]]', r'[[:^digit:]]'),
++        (r'[[:xdigit:]]', r'[[:^xdigit:]]'),
++        (r'[[:alnum:]]', r'[[:^alnum:]]'),
++        (r'[[:punct:]]', r'[[:^punct:]]'),
++        (r'\p{Any}', r'\P{Any}'),
++        (r'\p{Assigned}', r'\P{Assigned}'),
++        (r'\p{ASCII}', r'\p{ASCII=No}'),
++        (r'[[:ascii:]]', r'[[:^ascii:]]'),
++        (r'\p{No_Block}', r'\P{No_Block}'),
++        (r'\P{Alpha=No}', r'\p{Alpha=No}'),
++    ]
++)
++def test_negated_properties_complement(pos, neg, flags):
++    """Negated properties are the exact complement of the positive form."""
++
++    assert _complement_check(pos, neg, flags, _STR_CHARS) == []
++    if not flags & re.A:
++        assert _complement_check(pos.encode(), neg.encode(), flags, _BYTE_CHARS) == []
++
++
++def test_negated_property_ignorecase():
++    """Negated property under `IGNORECASE`."""
++
++    p = bre.compile(r'\P{Lu}', re.IGNORECASE)
++    assert [c for c in 'Aa1' if p.fullmatch(c)] == ['1']
++    assert bre.match(r'[^A\P{Lu}]+', 'BAAA').group(0) == 'B'
++    assert bre.fullmatch(r'[^A\P{Lu}]+', 'BAAA') is None
++    assert bre.match(r'[[:^digit:]]', '\u0663') is not None
++
++
++def test_new_property_names():
++    """Test `Any`, `Assigned`, `ASCII`, `Is` prefixes, `L&`."""
++
++    assert bre.compile(r'\p{Any}', re.A).match('\u3000') is not None
++    assert bre.match(r'\p{Assigned}', '\u0378') is None
++    assert bre.match(r'\P{Assigned}', '\u0378') is not None
++    for p in (
++        r'\p{IsLu}', r'\p{gc=IsLu}', r'\p{IsGC=Lu}', r'\p{IsAlpha=Yes}', r'[[:IsLu:]]',
++        r'\p{L&}', r'\p{gc=L&}', r'\P{Alpha=No}'
++    ):
++        assert bre.match(p, 'A') is not None, p
++        assert bre.match(p, '1') is None, p
++
++
++@pytest.mark.parametrize(
++    'pattern,string,expected',
++    [
++        (r'[[:blank:]-z]+', ' -za', ' -z'),
++        (r'[\-\p{N}]+', '-1\\', '-1'),
++        (r'[\p{Han}^a]+', '^a\u4e2db', '^a\u4e2d'),
++        (rb'[\p{Han}^a]+', b'^ab', b'^a'),
++        (r'[^^]+', 'ab^', 'ab'),
++        (r'[\10\p{Nd}]+', '\x0819a', '\x0819'),
++        (rb'[\10\p{Nd}]+', b'\x0819a', b'\x0819'),
++        (rb'[\1\p{Han}2]+', b'\x012a', b'\x012'),
++        (rb'[a-\N{SNOWMAN}]+', b'ab\xff`', b'ab\xff'),
++        (rb'[-\N{SNOWMAN}-\N{SNOWFLAKE}-Z]+', b'-Z\xffa', b'-Z'),
++        (r'[%--]+', '%,-a', '%,-'),
++        (r'[]a]+', ']ab', ']a'),
++    ]
++)
++def test_char_set_parsing(pattern, string, expected):
++    """Character sets mean what they mean in Re."""
++
++    m = bre.match(pattern, string)
++    assert m is not None and m.group(0) == expected
++
++
++def test_bytes_reversed_named_range():
++    """A reversed range beyond the byte range is an error."""
++
++    with pytest.raises(PatternError):
++        bre.compile(rb'[\N{SNOWFLAKE}-\N{SNOWMAN}]')
++    assert bre.match(rb'[\N{SNOWMAN}-\N{SNOWFLAKE}]', b'a') is None
++
++
++def test_named_sequence():
++    """Named sequences are not characters."""
++
++    for p in (r'\N{KEYCAP NUMBER SIGN}', r'[\N{KEYCAP NUMBER SIGN}]'):
++        with pytest.raises(PatternError):
++            bre.compile(p)
++    with pytest.raises(PatternError):
++        bre.sub('a', r'\N{KEYCAP NUMBER SIGN}', 'a')
++
++
++def test_replace_template_names_and_null():
++    """Non-ASCII group names and trailing null escapes."""
++
++    assert bre.sub(r'(?P<café>a)', r'\g<café>!', 'a') == 'a!'
++    assert bre.subf(r'(?P<café>a)', r'{café}!', 'a') == 'a!'
++    with pytest.raises(PatternError):
++        bre.sub(rb'(?P<x>a)', b'\\g<caf\xe9>', b'a')
++    assert bre.sub('a', r'x\0', 'a') == 'x\x00'
++    assert bre.sub('a', r'x\00', 'a') == 'x\x00'
+diff --git a/tests/test_bregex.py b/tests/test_bregex.py
+index 5faac5c..e464bb1 100644
+--- a/tests/test_bregex.py
++++ b/tests/test_bregex.py
+@@ -2167,3 +2167,42 @@ def test_matching_compiled_replacement(method, auto_compile):
+     if method in ('subn', 'subfn'):
+         expected = (expected, 1)
+     assert getattr(target, method)(replacement, text) == expected
++
++
++@pytest.mark.parametrize(
++    'pattern,string',
++    [
++        (r'[[:alpha:]]\R', 'a\n'),
++        (rb'[[:alpha:]]\R', b'a\n'),
++        (r'[[:script=latin:]]\R', 'a\n'),
++        (r'(?V1)[\w--]]\R', 'a\n'),
++        (r'[^^]\R', 'a\n'),
++        (r'(?x)[#]\R # comment', '#\n'),
++    ]
++)
++def test_char_set_end(pattern, string):
++    """The end of a character set is found where Regex finds it."""
++
++    assert bregex.fullmatch(pattern, string) is not None
++
++
++@pytest.mark.parametrize('method', ['sub', 'subn', 'subf', 'subfn'])
++@pytest.mark.parametrize('auto_compile', [False, True])
++def test_mismatched_compiled_replacement(method, auto_compile):
++    """Templates compiled from a different pattern are rejected."""
++
++    fmt = method in ('subf', 'subfn')
++    other = bregex.compile('b').compile('{0}' if fmt else 'x', bregex.FORMAT if fmt else 0)
++    target = bregex.compile('a', auto_compile=auto_compile)
++    with pytest.raises(ValueError):
++        getattr(target, method)(other, 'a')
++
++
++def test_replace_template_names_null_and_sequences():
++    """Non-ASCII group names, trailing null escapes, and named sequences."""
++
++    assert bregex.sub(r'(?P<café>a)', r'\g<café>!', 'a') == 'a!'
++    assert bregex.subf(r'(?P<café>a)', r'{café}!', 'a') == 'a!'
++    assert bregex.sub('a', r'x\0', 'a') == 'x\x00'
++    with pytest.raises(PatternError):
++        bregex.sub('a', r'\N{KEYCAP NUMBER SIGN}', 'a')
+diff --git a/tools/unipropgen.py b/tools/unipropgen.py
+index ee7877f..482cd87 100644
+--- a/tools/unipropgen.py
++++ b/tools/unipropgen.py
+@@ -316,6 +316,8 @@ def gen_blocks(output, ascii_props=False, append=False, prefix="", aliases=None)
+                     if piece[0] > last + 1:
+                         no_block_inverse.append((last + 1, piece[0] - 1))
+                     last = piece[1]
++                if last < max_range:
++                    no_block_inverse.append((last + 1, max_range))
+             for block, name in ((no_block, 'noblock'), (no_block_inverse, '^noblock')):
+                 f.write('\n    "%s": "' % name)
+                 for piece in block:
+@@ -760,6 +762,12 @@ def gen_binary(table, output, ascii_props=False, append=False, prefix="", aliase
+ 
+     gen_uposix(table, binary, ascii_props)
+ 
++    # UTS #18 properties: `Any`, `Assigned`, and `ASCII`
++    # `Any` is every code point, even when restricted to ASCII.
++    binary['any'] = list(ALL_CHARS)
++    binary['assigned'] = list(((ALL_CHARS - ASCII_UNUSED) if ascii_props else ALL_CHARS) - set(table['c']['n']))
++    binary['ascii'] = list(range(0x00, MAXVALIDASCII + 1))
++
+     if aliases:
+         for v in aliases.get('binary', {}).values():
+             if v not in binary and '^' + v not in binary:
