@@ -14,6 +14,7 @@ on:
         default: tomlkit-conformance
         type: choice
         options:
+          - pymdownx-raw-html-links-and-attributes
           - backrefs-regex-preprocessor-edge-cases
           - bracex-bash-brace-expansion
           - soupsieve-css-selector-edge-cases

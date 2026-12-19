@@ -1,0 +1,1156 @@
+diff --git a/pymdownx/b64.py b/pymdownx/b64.py
+index 8c326f6..daff00f 100644
+--- a/pymdownx/b64.py
++++ b/pymdownx/b64.py
+@@ -39,40 +39,17 @@ file_types = {
+     (".svg",): "image/svg+xml",
+ }
+ 
+-RE_TAG_HTML = re.compile(
+-    r'''(?xus)
+-    (?:
+-        (?P<avoid>
+-            <\s*(?P<script_name>script|style)[^>]*>.*?</\s*(?P=script_name)\s*> |
+-            (?:(\r?\n?\s*)<!--[\s\S]*?-->(\s*)(?=\r?\n)|<!--[\s\S]*?-->)
+-        )|
+-        (?P<open><\s*(?P<tag>img))
+-        (?P<attr>(?:\s+[\w\-:]+(?:\s*=\s*(?:"[^"]*"|'[^']*'))?)*)
+-        (?P<close>\s*(?:\/?)>)
+-    )
+-    '''
+-)
+-
+-RE_TAG_LINK_ATTR = re.compile(
+-    r'''(?xus)
+-    (?P<attr>
+-        (?:
+-            (?P<name>\s+src\s*=\s*)
+-            (?P<path>"[^"]*"|'[^']*')
+-        )
+-    )
+-    '''
+-)
+-
+-
+-def repl_path(m, base_path, root_path, restrict_path=True):
+-    """Replace path with b64 encoded data."""
+-
+-    link = m.group(0)
++def repl_path(value, base_path, root_path, restrict_path=True):
++    """Return the image at the path as base64 encoded data URL, or `None` if it is not converted."""
++
+     try:
+-        _, _, path, _, _, _, is_url, is_absolute = util.parse_url(m.group('path')[1:-1])
+-        if not is_url:
+-            path = util.url2path(path)
++        url = util.clean_url(util.unescape_attribute(value))
++        if not url or util.is_network_path(url):
++            return None
++        _, _, path, _, _, _, is_url, is_absolute = util.parse_unescaped_url(url)
++        if is_url:
++            return None
++        path = util.url2path(path)
+ 
+         if is_absolute:
+             file_name = os.path.normpath(path)
+@@ -85,38 +62,46 @@ def repl_path(m, base_path, root_path, restrict_path=True):
+             # Append `os.sep` so a sibling directory whose name shares a prefix
+             # (e.g. `/x/docs` vs `/x/docs_evil`) cannot satisfy the check.
+             if not filename.startswith(root_path + os.sep if not root_path.endswith(os.sep) else root_path):
+-                return link
++                return None
+ 
+         if os.path.exists(file_name):
+             ext = os.path.splitext(file_name)[1].lower()
+             for b64_ext in file_types:
+                 if ext in b64_ext:
+                     with open(file_name, "rb") as f:
+-                        link = " src=\"data:{};base64,{}\"".format(
++                        return "data:{};base64,{}".format(
+                             file_types[b64_ext],
+                             base64.b64encode(f.read()).decode('ascii')
+                         )
+-                    break
+     except Exception:  # pragma: no cover
+         # Parsing crashed and burned; no need to continue.
+         pass
+ 
+-    return link
+-
+-
+-def repl(m, base_path, root_path, restrict_path=True):
+-    """Replace."""
+-
+-    if m.group('avoid'):
+-        tag = m.group('avoid')
+-    else:
+-        tag = m.group('open')
+-        tag += RE_TAG_LINK_ATTR.sub(
+-            lambda m2: repl_path(m2, base_path, root_path, restrict_path),
+-            m.group('attr')
+-        )
+-        tag += m.group('close')
+-    return tag
++    return None
++
++
++def convert_html(text, base_path, root_path, restrict_path=True):
++    """Replace the `src` of `img` tags with base64 encoded data."""
++
++    out = []
++    last = 0
++    for kind, start, end, tag in util.iter_html(text):
++        if kind != 'tag' or tag.is_end or tag.name != 'img':
++            continue
++        for attr in tag.attrs:
++            if attr.name != 'src' or attr.quote is None:
++                continue
++            data = repl_path(text[attr.value_start:attr.value_end], base_path, root_path, restrict_path)
++            if data is None:
++                continue
++            out.append(text[last:attr.start])
++            out.append(text[attr.start:attr.value_start - (1 if attr.quote else 0)])
++            out.append('"{}"'.format(util.escape_attribute_value(data)))
++            last = attr.end
++    if not out:
++        return text
++    out.append(text[last:])
++    return ''.join(out)
+ 
+ 
+ class B64Postprocessor(Postprocessor):
+@@ -129,7 +114,7 @@ class B64Postprocessor(Postprocessor):
+         root_path = self.config['root_path']
+         root_path = base_path if not root_path else os.path.abspath(root_path)
+         restrict_path = self.config['restrict_path']
+-        text = RE_TAG_HTML.sub(lambda m: repl(m, base_path, root_path, restrict_path=restrict_path), text)
++        text = convert_html(text, base_path, root_path, restrict_path=restrict_path)
+         return text
+ 
+ 
+diff --git a/pymdownx/pathconverter.py b/pymdownx/pathconverter.py
+index b2359eb..c47b9eb 100644
+--- a/pymdownx/pathconverter.py
++++ b/pymdownx/pathconverter.py
+@@ -37,108 +37,104 @@ from markdown import Extension
+ from markdown.postprocessors import Postprocessor
+ from . import util
+ import os
+-import re
+ from urllib.parse import urlunparse
+ 
+-RE_TAG_HTML = r'''(?xus)
+-    (?:
+-        (?P<avoid>
+-            <\s*(?P<script_name>script|style)[^>]*>.*?</\s*(?P=script_name)\s*> |
+-            (?:(\r?\n?\s*)<!--[\s\S]*?-->(\s*)(?=\r?\n)|<!--[\s\S]*?-->)
+-        )|
+-        (?P<open><\s*(?P<tag>(?:%s)))
+-        (?P<attr>(?:\s+[\w\-:]+(?:\s*=\s*(?:"[^"]*"|'[^']*'))?)*)
+-        (?P<close>\s*(?:\/?)>)
+-    )
+-    '''
+-
+-RE_TAG_LINK_ATTR = re.compile(
+-    r'''(?xus)
+-    (?P<attr>
+-        (?:
+-            (?P<name>\s+(?:href|src)\s*=\s*)
+-            (?P<path>"[^"]*"|'[^']*')
+-        )
+-    )
+-    '''
+-)
++def _build_url(url, scheme, netloc, path, params, query, fragment):
++    """Build the URL, keeping an empty query or fragment if the original URL has one."""
+ 
++    has_fragment = '#' in url
++    has_query = '?' in url.split('#', 1)[0]
++    link = urlunparse((scheme, netloc, path, params, '', ''))
++    if has_query or query:
++        link += '?' + query
++    if has_fragment or fragment:
++        link += '#' + fragment
++    return link
+ 
+-def repl_relative(m, base_path, relative_path):
+-    """Replace path with relative path."""
+ 
+-    link = m.group(0)
+-    try:
+-        scheme, netloc, path, params, query, fragment, is_url, is_absolute = util.parse_url(m.group('path')[1:-1])
+-
+-        if not is_url:
+-            # Get the absolute path of the file or return
+-            # if we can't resolve the path
+-            path = util.url2path(path)
+-            if (not is_absolute):
+-                # Convert current relative path to absolute
+-                path = os.path.relpath(
+-                    os.path.normpath(os.path.join(base_path, path)),
+-                    os.path.normpath(relative_path)
+-                )
+-                # Convert the path, URL encode it, and format it as a link
+-                path = util.path2url(path)
+-                link = '{}"{}"'.format(
+-                    m.group('name'),
+-                    urlunparse((scheme, netloc, path, params, query, fragment))
+-                )
+-    except Exception:  # pragma: no cover
+-        # Parsing crashed and burned; no need to continue.
+-        pass
++def _keep_directory(original, path):
++    """Keep the trailing slash of a directory link that path normalization removes."""
+ 
+-    return link
++    if original.endswith(('/', os.sep)) and not path.endswith('/'):
++        path += '/'
++    return path
+ 
+ 
+-def repl_absolute(m, base_path, file_scheme):
+-    """Replace path with absolute path."""
++def repl_relative(url, base_path, relative_path):
++    """Return the URL relative to the relative path, or `None` if it is not converted."""
+ 
+-    link = m.group(0)
+-    try:
+-        scheme, netloc, path, params, query, fragment, is_url, is_absolute = util.parse_url(m.group('path')[1:-1])
+-
+-        if (not is_absolute and not is_url):
+-            path = util.url2path(path)
+-            path = os.path.normpath(os.path.join(base_path, path))
+-            path = util.path2url(path)
+-            if file_scheme:
+-                if not path.startswith('/'):
+-                    path = '/' + path
+-                link = '{}"{}"'.format(
+-                    m.group('name'),
+-                    urlunparse(("file", netloc, path, params, query, fragment))
+-                )
+-            else:
+-                start = '/' if not path.startswith('/') else ''
+-                link = '{}"{}{}"'.format(
+-                    m.group('name'),
+-                    start,
+-                    urlunparse((scheme, netloc, path, params, query, fragment))
+-                )
+-    except Exception:  # pragma: no cover
+-        # Parsing crashed and burned; no need to continue.
+-        pass
++    scheme, netloc, path, params, query, fragment, is_url, is_absolute = util.parse_unescaped_url(url)
+ 
+-    return link
++    if not is_url and not is_absolute:
++        # Get the absolute path of the file
++        path = util.url2path(path)
++        original = path
++        # Convert current relative path to absolute
++        path = os.path.relpath(
++            os.path.normpath(os.path.join(base_path, path)),
++            os.path.normpath(relative_path)
++        )
++        # Convert the path, URL encode it, and format it as a link
++        path = _keep_directory(original, util.path2url(path))
++        return _build_url(url, scheme, netloc, path, params, query, fragment)
++    return None
++
++
++def repl_absolute(url, base_path, file_scheme):
++    """Return the URL as an absolute path, or `None` if it is not converted."""
++
++    scheme, netloc, path, params, query, fragment, is_url, is_absolute = util.parse_unescaped_url(url)
++
++    if not is_absolute and not is_url:
++        path = util.url2path(path)
++        original = path
++        path = os.path.normpath(os.path.join(base_path, path))
++        path = _keep_directory(original, util.path2url(path))
++        if file_scheme:
++            if not path.startswith('/'):
++                path = '/' + path
++            return _build_url(url, "file", netloc, path, params, query, fragment)
++        else:
++            start = '/' if not path.startswith('/') else ''
++            return start + _build_url(url, scheme, netloc, path, params, query, fragment)
++    return None
+ 
+ 
+-def repl(m, base_path, rel_path=None, file_scheme=None):
+-    """Replace."""
++def convert_value(value, convert):
++    """Convert an attribute value with the given converter, returning `None` if it is not converted."""
+ 
+-    if m.group('avoid'):
+-        tag = m.group('avoid')
+-    else:
+-        tag = m.group('open')
+-        if rel_path is None:
+-            tag += RE_TAG_LINK_ATTR.sub(lambda m2: repl_absolute(m2, base_path, file_scheme), m.group('attr'))
+-        else:
+-            tag += RE_TAG_LINK_ATTR.sub(lambda m2: repl_relative(m2, base_path, rel_path), m.group('attr'))
+-        tag += m.group('close')
+-    return tag
++    url = util.clean_url(util.unescape_attribute(value))
++    if not url or util.is_network_path(url):
++        return None
++    try:
++        return convert(url)
++    except Exception:  # pragma: no cover
++        # Parsing crashed and burned; no need to continue.
++        return None
++
++
++def convert_html(text, tags, convert):
++    """Convert the `src` and `href` attributes of the given tags."""
++
++    out = []
++    last = 0
++    for kind, start, end, tag in util.iter_html(text):
++        if kind != 'tag' or tag.is_end or tag.name not in tags:
++            continue
++        for attr in tag.attrs:
++            if attr.name not in ('src', 'href') or attr.quote is None:
++                continue
++            link = convert_value(text[attr.value_start:attr.value_end], convert)
++            if link is None:
++                continue
++            out.append(text[last:attr.start])
++            out.append(text[attr.start:attr.value_start - (1 if attr.quote else 0)])
++            out.append('"{}"'.format(util.escape_attribute_value(link)))
++            last = attr.end
++    if not out:
++        return text
++    out.append(text[last:])
++    return ''.join(out)
+ 
+ 
+ class PathConverterPostprocessor(Postprocessor):
+@@ -151,11 +147,11 @@ class PathConverterPostprocessor(Postprocessor):
+         relativepath = self.config['relative_path']
+         absolute = bool(self.config['absolute'])
+         filescheme = bool(self.config['file_scheme'])
+-        tags = re.compile(RE_TAG_HTML % '|'.join(self.config['tags'].split()))
++        tags = {util.ascii_lower(t) for t in self.config['tags'].split()}
+         if not absolute and basepath and relativepath:
+-            text = tags.sub(lambda m: repl(m, basepath, rel_path=relativepath), text)
++            text = convert_html(text, tags, lambda url: repl_relative(url, basepath, relativepath))
+         elif absolute and basepath:
+-            text = tags.sub(lambda m: repl(m, basepath, file_scheme=filescheme), text)
++            text = convert_html(text, tags, lambda url: repl_absolute(url, basepath, filescheme))
+         return text
+ 
+ 
+diff --git a/pymdownx/striphtml.py b/pymdownx/striphtml.py
+index 1bc4312..5a32f0e 100644
+--- a/pymdownx/striphtml.py
++++ b/pymdownx/striphtml.py
+@@ -25,85 +25,113 @@ DEALINGS IN THE SOFTWARE.
+ """
+ from markdown import Extension
+ from markdown.postprocessors import Postprocessor
++from . import util
+ import re
+ 
++RE_COMMENT_TRAILING_SPACE = re.compile(r'\s*')
++HTML_SPACE = util.HTML_SPACE
+ 
+-RE_TAG_HTML = re.compile(
+-    r'''(?x)
+-    (?:
+-        (?P<comments>(?:\r?\n?\s*)<!--(?:-(?!->)|[^-])*?-->(?:\s*)(?=\r?\n)|<!--[\s\S]*?-->)|
+-        (?P<scripts>
+-            (?P<script_open><(?P<script_name>style|script))
+-            (?P<script_attr>(?:\s+[\w\-:]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'`=<>]+))?)*)
+-            (?P<script_rest>\s*>.*?</(?P=script_name)\s*>)
+-        )|
+-        (?P<open><(?P<name>[\w\:\.\-]+))
+-        (?P<attr>(?:\s+[\w\-:]+(?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'`=<>]+))?)*)
+-        (?P<close>\s*(?P<self_close>/)?>)|
+-        (?P<close_tag></(?P<close_name>[\w\:\.\-]+)\s*>)
+-    )
+-    ''',
+-    re.DOTALL | re.UNICODE
+-)
+-
+-TAG_BAD_ATTR = r'''(?x)
+-(?P<attr>
+-    (?:
+-        \s+(?:%s)
+-        (?:\s*=\s*(?:"[^"]*"|'[^']*'|[^\s"'`=<>]+))
+-    )*
+-)
+-'''
++
++def _separates(prev: str, following: str) -> bool:
++    """
++    Check that `following` still starts a new attribute, or ends the tag, after a token of kind `prev`.
++
++    `prev` is `tag` (the tag name), `name` (an attribute with no value), `unquoted` or `quoted` (an attribute value).
++    """
++
++    if prev == 'quoted' or not following:
++        return True
++    c = following[0]
++    if prev == 'unquoted':
++        return c in HTML_SPACE or c == '>'
++    if c == '/' or c == '>':
++        return True
++    if c not in HTML_SPACE:
++        return False
++    # After a name with no value, an `=` following white space would give that attribute a value.
++    return prev != 'name' or not following.lstrip(HTML_SPACE).startswith('=')
+ 
+ 
+ class StripHtmlPostprocessor(Postprocessor):
+-    """Post processor to strip out unwanted content."""
++    """Post process to strip out unwanted content."""
+ 
+     def __init__(self, strip_comments, strip_js_on_attributes, strip_attributes, md):
+         """Initialize."""
+ 
+-        self.strip_comments = strip_comments
+-        self.re_attributes = None
+-        attributes = [re.escape(a.strip()) for a in strip_attributes]
+-        if strip_js_on_attributes:
+-            attributes.append(r'on[\w]+')
+-        if attributes:
+-            self.re_attributes = re.compile(
+-                TAG_BAD_ATTR % '|'.join(attributes),
+-                re.DOTALL | re.UNICODE
+-            )
++        self.strip_comments = bool(strip_comments)
++        self.strip_js_on_attributes = bool(strip_js_on_attributes)
++        self.strip_attributes = frozenset(
++            util.ascii_lower(a.strip()) for a in (strip_attributes or []) if a.strip()
++        )
+ 
+         super().__init__(md)
+ 
+-    def repl(self, m):
+-        """Replace comments and unwanted attributes."""
+-
+-        if m.group('comments'):
+-            tag = '' if self.strip_comments else m.group('comments')
+-        else:
+-            if m.group('scripts'):
+-                tag = m.group('script_open')
+-                if self.re_attributes is not None:
+-                    tag += self.re_attributes.sub('', m.group('script_attr'))
+-                else:
+-                    tag += m.group('script_attr')
+-                tag += m.group('script_rest')
+-            elif m.group('close_tag'):
+-                tag = m.group(0)
+-            else:
+-                tag = m.group('open')
+-                if self.re_attributes is not None:
+-                    tag += self.re_attributes.sub('', m.group('attr'))
+-                else:
+-                    tag += m.group('attr')
+-                tag += m.group('close')
+-        return tag
++    def is_bad_attribute(self, name):
++        """Check if the attribute should be stripped."""
++
++        return (
++            name in self.strip_attributes or
++            (self.strip_js_on_attributes and name.startswith('on') and len(name) > 2)
++        )
++
++    def strip_tag(self, text, tag):
++        """Return the tag with unwanted attributes removed."""
++
++        if not any(self.is_bad_attribute(a.name) for a in tag.attrs):
++            return text[tag.start:tag.end]
++
++        out = [text[tag.start:tag.name_end]]
++        prev = 'tag'
++        for attr in tag.attrs:
++            if self.is_bad_attribute(attr.name):
++                continue
++            sep = text[attr.sep_start:attr.start]
++            body = text[attr.start:attr.end]
++            if not _separates(prev, sep + body):
++                sep = ' ' if _separates(prev, ' ' + body) else '/'
++            out.append(sep)
++            out.append(body)
++            prev = 'name' if attr.quote is None else ('quoted' if attr.quote else 'unquoted')
++        tail = text[tag.tail_start:tag.end]
++        if not _separates(prev, tail):
++            tail = ' ' + tail
++        out.append(tail)
++        return ''.join(out)
+ 
+     def run(self, text):
+         """Strip out ids and classes for a simplified HTML output."""
+ 
+-        strip = self.strip_comments or self.strip_js_on_attributes or self.re_attributes
+-        return RE_TAG_HTML.sub(self.repl, text) if strip else text
++        if not (self.strip_comments or self.strip_js_on_attributes or self.strip_attributes):
++            return text
++
++        strip_attrs = self.strip_js_on_attributes or bool(self.strip_attributes)
++        out = []
++        skip_to = 0
++        for kind, start, end, tag in util.iter_html(text, sanitize=True):
++            if start < skip_to:
++                # Skip the white space removed after a comment
++                start = skip_to
++            if kind == 'tag':
++                out.append(self.strip_tag(text, tag) if strip_attrs and not tag.is_end else text[start:end])
++            elif kind == 'comment' and self.strip_comments:
++                # A comment that only white space separates from a new line is removed with that white space,
++                # up to the new line.
++                ws = RE_COMMENT_TRAILING_SPACE.match(text, end).group(0)
++                k = ws.rfind('\n')
++                if k != -1:
++                    while out:
++                        last = out[-1].rstrip()
++                        if last:
++                            out[-1] = last
++                            break
++                        out.pop()
++                    skip_to = end + k
++                elif out and out[-1].endswith('<'):
++                    # Removing the comment would join the `<` before it to what follows.
++                    out.append(text[start:end])
++            elif start < end:
++                out.append(text[start:end])
++        return ''.join(out)
+ 
+ 
+ class StripHtmlExtension(Extension):
+diff --git a/pymdownx/util.py b/pymdownx/util.py
+index 153dab0..b282ccf 100644
+--- a/pymdownx/util.py
++++ b/pymdownx/util.py
+@@ -19,7 +19,7 @@ from urllib.request import pathname2url, url2pathname
+ from urllib.parse import urlparse
+ from functools import wraps
+ import warnings
+-from typing import Sequence, Callable, Any
++from typing import Sequence, Callable, Any, Iterator
+ 
+ if sys.platform.startswith('win'):
+     _PLATFORM = "windows"
+@@ -90,6 +90,373 @@ def unescape_attribute(value: str) -> str:
+     return RE_ATTR_CHAR_REF.sub(replace, value)
+ 
+ 
++def escape_attribute_value(value: str) -> str:
++    """
++    Escape a value for a double quoted attribute.
++
++    Double quotes are escaped, and so is any `&` that a browser would read as the start of a character reference,
++    so the value reads back as the literal text it is. Other text is left as is.
++    """
++
++    def replace(m: re.Match[str]) -> str:
++        """Escape the ampersand of references that would be resolved."""
++
++        ref = m.group(0)
++        return '&amp;' + ref[1:] if ref.startswith('&#') or ref[1:] in html5 else ref
++
++    return RE_ATTR_CHAR_REF.sub(replace, str(value)).replace('"', '&quot;')
++
++
++# ---------------------------------------------------------------------------
++# Reading raw HTML the way the HTML standard's tokenizer reads it.
++# ---------------------------------------------------------------------------
++
++HTML_SPACE = '\t\n\f\r '
++_ASCII_LOWER = str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
++
++RE_HTML_SPACE = re.compile(r'[\t\n\f\r ]*')
++RE_HTML_TAG_NAME = re.compile(r'[^\t\n\f\r />]*')
++RE_HTML_ATTR_NAME = re.compile(r'[^\t\n\f\r />][^\t\n\f\r />=]*')
++RE_HTML_UNQUOTED = re.compile(r'[^\t\n\f\r >]+')
++RE_HTML_COMMENT_END = re.compile(r'--!?>')
++RE_HTML_SCRIPT_DATA = re.compile(r'<!--|</script(?=[\t\n\f\r />])', re.I | re.A)
++RE_HTML_SCRIPT_ESCAPED = re.compile(r'-->|</?script(?=[\t\n\f\r />])', re.I | re.A)
++RE_HTML_SCRIPT_DOUBLE_ESCAPED = re.compile(r'-->|</script(?=[\t\n\f\r />])', re.I | re.A)
++
++# Elements whose content is text (`RCDATA` or `RAWTEXT`) and not markup when they are HTML elements.
++HTML_RAW_TEXT = frozenset(
++    ('script', 'style', 'xmp', 'iframe', 'noembed', 'noframes', 'noscript', 'textarea', 'title', 'plaintext')
++)
++# Elements that take the parser out of foreign (SVG and MathML) content.
++HTML_FOREIGN_BREAKOUT = frozenset(
++    (
++        'b', 'big', 'blockquote', 'body', 'br', 'center', 'code', 'dd', 'div', 'dl', 'dt', 'em', 'embed',
++        'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'head', 'hr', 'i', 'img', 'li', 'listing', 'menu', 'meta', 'nobr',
++        'ol', 'p', 'pre', 'ruby', 's', 'small', 'span', 'strong', 'strike', 'sub', 'sup', 'table', 'tt', 'u',
++        'ul', 'var'
++    )
++)
++_RE_RAW_TEXT_END: dict[str, re.Pattern[str]] = {}
++
++
++def ascii_lower(value: str) -> str:
++    """Lower case ASCII letters only, as HTML does for tag and attribute names."""
++
++    return value.translate(_ASCII_LOWER)
++
++
++class HtmlAttribute:
++    """
++    An attribute of an HTML tag.
++
++    `sep_start` is where the separator before the attribute (white space and `/`) starts, `start` is where the
++    name starts, and `end` is where the attribute ends. `value_start` and `value_end` delimit the value without
++    quotes. `quote` is the quote character, `''` for an unquoted value, and `None` if there is no value.
++    """
++
++    __slots__ = ('sep_start', 'start', 'name_end', 'name', 'value_start', 'value_end', 'quote', 'end')
++
++    def __init__(
++        self, sep_start: int, start: int, name_end: int, name: str,
++        value_start: int, value_end: int, quote: str | None, end: int
++    ) -> None:
++        """Initialize."""
++
++        self.sep_start = sep_start
++        self.start = start
++        self.name_end = name_end
++        self.name = name
++        self.value_start = value_start
++        self.value_end = value_end
++        self.quote = quote
++        self.end = end
++
++
++class HtmlTag:
++    """
++    A start or end tag.
++
++    `name_end` is where the tag name ends, `tail_start` is where the separator before the closing `/>` or `>`
++    starts.
++    """
++
++    __slots__ = ('start', 'end', 'name', 'name_end', 'is_end', 'self_closing', 'attrs', 'tail_start')
++
++    def __init__(
++        self, start: int, end: int, name: str, name_end: int, is_end: bool,
++        self_closing: bool, attrs: list[HtmlAttribute], tail_start: int
++    ) -> None:
++        """Initialize."""
++
++        self.start = start
++        self.end = end
++        self.name = name
++        self.name_end = name_end
++        self.is_end = is_end
++        self.self_closing = self_closing
++        self.attrs = attrs
++        self.tail_start = tail_start
++
++
++def parse_html_tag(text: str, start: int) -> HtmlTag | None:
++    """
++    Read the start or end tag at `start` (the `<`), or return `None` if it is never closed.
++
++    The caller has checked that `<` is followed by an ASCII letter, or by `/` and an ASCII letter.
++    """
++
++    n = len(text)
++    is_end = text[start + 1] == '/'
++    m = RE_HTML_TAG_NAME.match(text, start + (2 if is_end else 1))
++    name = ascii_lower(m.group(0))
++    pos = name_end = m.end()
++    attrs = []
++    while True:
++        # Before attribute name: white space and `/` separate attributes.
++        sep_start = pos
++        while True:
++            pos = RE_HTML_SPACE.match(text, pos).end()
++            if pos >= n:
++                return None
++            c = text[pos]
++            if c != '/':
++                break
++            if pos + 1 >= n:
++                return None
++            if text[pos + 1] == '>':
++                return HtmlTag(start, pos + 2, name, name_end, is_end, True, attrs, sep_start)
++            pos += 1
++        if c == '>':
++            return HtmlTag(start, pos + 1, name, name_end, is_end, False, attrs, sep_start)
++
++        # Attribute name
++        attr_start = pos
++        pos = RE_HTML_ATTR_NAME.match(text, pos).end()
++        attr_name_end = pos
++        p = RE_HTML_SPACE.match(text, pos).end()
++        if p >= n:
++            return None
++        if text[p] != '=':
++            # No value
++            attrs.append(
++                HtmlAttribute(
++                    sep_start, attr_start, attr_name_end, ascii_lower(text[attr_start:attr_name_end]),
++                    attr_name_end, attr_name_end, None, attr_name_end
++                )
++            )
++            continue
++
++        # Attribute value
++        p = RE_HTML_SPACE.match(text, p + 1).end()
++        if p >= n:
++            return None
++        c = text[p]
++        if c == '"' or c == "'":
++            close = text.find(c, p + 1)
++            if close == -1:
++                return None
++            value_start, value_end, quote, pos = p + 1, close, c, close + 1
++        elif c == '>':
++            value_start, value_end, quote, pos = p, p, '', p
++        else:
++            value_end = RE_HTML_UNQUOTED.match(text, p).end()
++            value_start, quote, pos = p, '', value_end
++        attrs.append(
++            HtmlAttribute(
++                sep_start, attr_start, attr_name_end, ascii_lower(text[attr_start:attr_name_end]),
++                value_start, value_end, quote, pos
++            )
++        )
++
++
++def _raw_text_end(text: str, name: str, pos: int) -> tuple[int, HtmlTag | None]:
++    """
++    Find the end tag of a `RAWTEXT` or `RCDATA` element whose content starts at `pos`.
++
++    Returns where the content ends and the end tag, or `None` if the element is never closed.
++    """
++
++    if name == 'plaintext':
++        return len(text), None
++    pattern = _RE_RAW_TEXT_END.get(name)
++    if pattern is None:
++        pattern = _RE_RAW_TEXT_END[name] = re.compile(
++            r'</{}(?=[\t\n\f\r />])'.format(re.escape(name)), re.I | re.A
++        )
++    m = pattern.search(text, pos)
++    if m is None:
++        return len(text), None
++    return m.start(), parse_html_tag(text, m.start())
++
++
++def _script_data_end(text: str, pos: int) -> tuple[int, HtmlTag | None]:
++    """
++    Find the end tag of a `script` element whose content starts at `pos`.
++
++    This follows the script data states, including the escaped and double escaped states (`<!--` and nested
++    `<script>`). Returns where the content ends and the end tag, or `None` if the element is never closed.
++    """
++
++    state = 0  # 0: data, 1: escaped, 2: double escaped
++    patterns = (RE_HTML_SCRIPT_DATA, RE_HTML_SCRIPT_ESCAPED, RE_HTML_SCRIPT_DOUBLE_ESCAPED)
++    while True:
++        m = patterns[state].search(text, pos)
++        if m is None:
++            return len(text), None
++        found = m.group(0)
++        if found == '<!--':
++            # The dashes of `<!--` count toward a closing `-->`.
++            state, pos = 1, m.start() + 2
++        elif found == '-->':
++            state, pos = 0, m.end()
++        elif found[1] != '/':
++            # `<script` followed by white space, `/` or `>`
++            state, pos = 2, m.end() + 1
++        elif state == 2:
++            state, pos = 1, m.end() + 1
++        else:
++            return m.start(), parse_html_tag(text, m.start())
++
++
++def iter_html(text: str, sanitize: bool = False) -> Iterator[tuple[str, int, int, HtmlTag | None]]:
++    """
++    Split HTML into tokens the way a browser's tokenizer does.
++
++    Yields `(kind, start, end, tag)` where kind is one of:
++
++    - `text`: text.
++    - `tag`: a start or end tag (`tag` is set).
++    - `comment`: a comment.
++    - `other`: a bogus comment (`<!DOCTYPE>`, `<?...>`, `</ ...>`), a CDATA section or `</>`.
++    - `raw`: the content of a `script`, `style` or other raw text element.
++    - `rest`: everything after something that is never closed; a browser reads none of it as markup.
++
++    The content of raw text elements is not markup unless they are SVG or MathML elements. If `sanitize` is
++    enabled, the reading errs on the side of finding more tags: an unclosed comment or raw text element is
++    taken as text and what follows is read as markup, and once SVG or MathML content is entered, `script`,
++    `style` and the like are no longer taken for raw text elements.
++    """
++
++    n = len(text)
++    pos = 0
++    text_start = 0
++    foreign = []  # type: list[str]
++    no_raw = False
++    no_comment_end = False
++    rest = -1
++
++    while True:
++        i = text.find('<', pos)
++        if i == -1 or i + 1 >= n:
++            break
++        c = text[i + 1]
++        kind = ''
++        end = 0
++        tag = None
++        if c.isascii() and c.isalpha() or (c == '/' and i + 2 < n and text[i + 2].isascii() and text[i + 2].isalpha()):
++            tag = parse_html_tag(text, i)
++            if tag is None:
++                rest = i
++                break
++            kind, end = 'tag', tag.end
++        elif c == '!':
++            if text.startswith('<!--', i):
++                if text.startswith('>', i + 4):
++                    end = i + 5
++                elif text.startswith('->', i + 4):
++                    end = i + 6
++                else:
++                    m = None if no_comment_end else RE_HTML_COMMENT_END.search(text, i + 4)
++                    if m is None:
++                        if not sanitize:
++                            rest = i
++                            break
++                        no_comment_end = True
++                        pos = i + 4
++                        continue
++                    end = m.end()
++                kind = 'comment'
++            elif not sanitize and foreign and text.startswith('<![CDATA[', i):
++                end = text.find(']]>', i + 9)
++                if end == -1:
++                    rest = i
++                    break
++                kind, end = 'other', end + 3
++            else:
++                end = text.find('>', i + 2)
++                if end == -1:
++                    rest = i
++                    break
++                kind, end = 'other', end + 1
++        elif c == '?' or c == '/':
++            if text.startswith('</>', i):
++                end = i + 3
++            else:
++                end = text.find('>', i + 2)
++                if end == -1:
++                    rest = i
++                    break
++                end += 1
++            kind = 'other'
++        else:
++            pos = i + 1
++            continue
++
++        if i > text_start:
++            yield 'text', text_start, i, None
++        yield kind, i, end, tag
++        pos = text_start = end
++
++        if tag is None:
++            continue
++
++        name = tag.name
++        if tag.is_end:
++            if not sanitize and name in foreign:
++                while foreign.pop() != name:
++                    pass
++            continue
++        if name in ('svg', 'math'):
++            if not tag.self_closing:
++                foreign.append(name)
++            continue
++        if foreign:
++            if not sanitize and (
++                name in HTML_FOREIGN_BREAKOUT or
++                (name == 'font' and any(a.name in ('color', 'face', 'size') for a in tag.attrs))
++            ):
++                foreign.clear()
++            else:
++                continue
++        if name not in HTML_RAW_TEXT or tag.self_closing or no_raw:
++            continue
++
++        # Raw text element
++        if name == 'script':
++            raw_end, end_tag = _script_data_end(text, end)
++        else:
++            raw_end, end_tag = _raw_text_end(text, name, end)
++        if end_tag is None:
++            if sanitize:
++                no_raw = True
++                continue
++            rest = end
++            break
++        if raw_end > end:
++            yield 'raw', end, raw_end, None
++        yield 'tag', end_tag.start, end_tag.end, end_tag
++        pos = text_start = end_tag.end
++
++    if rest == -1:
++        if text_start < n:
++            yield 'text', text_start, n, None
++    else:
++        if rest > text_start:
++            yield 'text', text_start, rest, None
++        if rest < n:
++            yield 'rest', rest, n, None
++
++
+ def clamp(value: float, mn: float, mx: float) -> float:
+     """Clamp the value to the given minimum and maximum."""
+ 
+@@ -125,6 +492,8 @@ RE_WIN_DRIVE_LETTER = re.compile(r"^[A-Za-z]$")
+ RE_WIN_DRIVE_PATH = re.compile(r"^[A-Za-z]:(?:\\.*)?$")
+ RE_URL = re.compile('(http|ftp)s?|data|mailto|tel|news')
+ RE_WIN_DEFAULT_PROTOCOL = re.compile(r"^///[A-Za-z]:(?:/.*)?$")
++RE_URL_STRIP = re.compile(r'[\t\n\r]')
++URL_C0_CONTROL_OR_SPACE = ''.join(chr(c) for c in range(0x21))
+ # Windows file URL that uses backslashes: `file://c:\path` or `file://\c:\path`
+ 
+ 
+@@ -192,11 +561,31 @@ def parse_url(url: str) -> tuple[str, str, str, str, str, str, bool, bool]:
+     We also assume if we see something like c:/ it is a Windows path.
+     We don't bother checking if this **is** a Windows system, but
+     'nix users really shouldn't be creating weird names like c: for their folder.
++
++    Character references are resolved as they are in an HTML attribute value.
+     """
+ 
++    return parse_unescaped_url(unescape_attribute(url))
++
++
++def clean_url(url: str) -> str:
++    """Remove what a browser removes from a URL: leading and trailing C0 controls and spaces, tabs and newlines."""
++
++    return RE_URL_STRIP.sub('', url.strip(URL_C0_CONTROL_OR_SPACE))
++
++
++def is_network_path(url: str) -> bool:
++    """Check if a (cleaned, unescaped) URL starts with two slashes, which browsers read as a network location."""
++
++    return len(url) > 1 and url[0] in '/\\' and url[1] in '/\\'
++
++
++def parse_unescaped_url(url: str) -> tuple[str, str, str, str, str, str, bool, bool]:
++    """Parse a URL whose character references are already resolved. See `parse_url`."""
++
+     is_url = False
+     is_absolute = False
+-    scheme, netloc, path, params, query, fragment = urlparse(html.unescape(url))
++    scheme, netloc, path, params, query, fragment = urlparse(url)
+ 
+     if RE_URL.match(scheme):
+         # Clearly a URL
+@@ -229,8 +618,8 @@ def parse_url(url: str) -> tuple[str, str, str, str, str, str, bool, bool]:
+         scheme = 'file'
+         netloc = ''
+         is_absolute = True
+-    elif scheme != '' and netloc != '':
+-        # A non-file path or strange URL
++    elif scheme != '':
++        # Any other scheme, with or without a network location (`mailto:`, `magnet:?`, `strange://`)
+         is_url = True
+     elif path.startswith(('/', '\\')):
+         # /root path
+diff --git a/tests/test_extensions/test_b64.py b/tests/test_extensions/test_b64.py
+index 44128b5..f35f350 100644
+--- a/tests/test_extensions/test_b64.py
++++ b/tests/test_extensions/test_b64.py
+@@ -53,6 +53,13 @@ class TestB64(util.MdCase):
+         html = self.md.postprocessors['b64'].run('<scripty><img src="_assets/bg.png"></scripty>')
+         self.assertTrue(html.startswith('<scripty><img src="data:image/png;base64,'))
+ 
++    def test_unquoted_and_case(self):
++        """Test unquoted values and upper case names."""
++
++        run = self.md.postprocessors['b64'].run
++        self.assertTrue(run('<IMG alt=x SRC=_assets/bg.png>').startswith('<IMG alt=x SRC="data:image/png;base64,'))
++        self.assertEqual(run('<img src="//_assets/bg.png">'), '<img src="//_assets/bg.png">')
++
+     def test_relative_path(self):
+         """Test relative path."""
+ 
+diff --git a/tests/test_extensions/test_pathconverter.py b/tests/test_extensions/test_pathconverter.py
+index 7b0924e..d7171dc 100644
+--- a/tests/test_extensions/test_pathconverter.py
++++ b/tests/test_extensions/test_pathconverter.py
+@@ -482,3 +482,52 @@ class TestTags(util.MdCase):
+             '<script src="bg.js"></script>',
+             '<script src="bg.js"></script>'
+         )
++
++
++class TestBrowserReading(util.MdCase):
++    """Test that tags and links are read as a browser reads them."""
++
++    extension = ["pymdownx.pathconverter"]
++    extension_configs = {
++        "pymdownx.pathconverter": {
++            "base_path": "/Some/fake/path",
++            "absolute": True,
++            "tags": "img script a link style"
++        }
++    }
++
++    def check_raw(self, html, expected):
++        """Check the output of the post processor."""
++
++        self.assertEqual(self.md.postprocessors['path-converter'].run(html), expected)
++
++    def test_tags(self):
++        """Test case, separators and unquoted values."""
++
++        self.check_raw('<IMG SRC=a.png alt=x>', '<IMG SRC="/Some/fake/path/a.png" alt=x>')
++        self.check_raw('<img/src="a.png"/alt="x">', '<img/src="/Some/fake/path/a.png"/alt="x">')
++        self.check_raw('<img alt="x"src=\'a.png\'>', '<img alt="x"src="/Some/fake/path/a.png">')
++        self.check_raw('<img alt=\' src="x.png"\'>', '<img alt=\' src="x.png"\'>')
++        self.check_raw('<!-- <img src=a.png>', '<!-- <img src=a.png>')
++        self.check_raw(
++            '<script src=a.js><img src=b.png></script>',
++            '<script src="/Some/fake/path/a.js"><img src=b.png></script>'
++        )
++        self.check_raw('<a href=p.html?q="x">', '<a href="/Some/fake/path/p.html?q=&quot;x&quot;">')
++
++    def test_links(self):
++        """Test links that are left alone, and parts of links that are kept."""
++
++        for html in (
++            '<a href="magnet:?xt=1">', '<a href="sms:+123">', '<a href="xmpp:me@example.org">',
++            '<a href="//x/y">', '<a href="&#47;/x/y">'
++        ):
++            self.check_raw(html, html)
++        self.check_raw(
++            '<a href="p.html?a=1&region=us&copy=2">',
++            '<a href="/Some/fake/path/p.html?a=1&region=us&copy=2">'
++        )
++        self.check_raw('<a href="p.html?x=&amp;copy;">', '<a href="/Some/fake/path/p.html?x=&amp;copy;">')
++        self.check_raw('<a href="page.html?">', '<a href="/Some/fake/path/page.html?">')
++        self.check_raw('<a href="page.html#">', '<a href="/Some/fake/path/page.html#">')
++        self.check_raw('<a href="guide/?lang=en#intro">', '<a href="/Some/fake/path/guide/?lang=en#intro">')
+diff --git a/tests/test_extensions/test_striphmtl.py b/tests/test_extensions/test_striphmtl.py
+index 4886da9..e6ec8c7 100644
+--- a/tests/test_extensions/test_striphmtl.py
++++ b/tests/test_extensions/test_striphmtl.py
+@@ -59,6 +59,14 @@ class TestStripHTMLKeepComments(util.MdCase):
+         }
+     }
+ 
++    def test_keep_comments(self):
++        """Test that comments are kept while `on*` attributes are still stripped."""
++
++        self.assertEqual(
++            self.md.postprocessors['strip-html'].run('<!-- c --><a onclick="x">'),
++            '<!-- c --><a>'
++        )
++
+ class TestStripHTMLCase(util.MdCase):
+     """Test that tag and attribute names are matched case insensitively."""
+ 
+@@ -69,6 +77,55 @@ class TestStripHTMLCase(util.MdCase):
+         }
+     }
+ 
++    def test_case(self):
++        """Test upper case tag and attribute names."""
++
++        run = self.md.postprocessors['strip-html'].run
++        self.assertEqual(run('<IMG SRC=x ONCLICK="y" CLASS=z>'), '<IMG SRC=x>')
++        self.assertEqual(run('<\u017fcript>x</\u017fcript><a onclick=1>'), '<\u017fcript>x</\u017fcript><a>')
++        self.assertEqual(run('<SCR\u0130PT><a onclick=1>'), '<SCR\u0130PT><a>')
++
++    def test_separators(self):
++        """Test attributes separated by `/` or nothing at all."""
++
++        run = self.md.postprocessors['strip-html'].run
++        self.assertEqual(
++            run('<div><img src="a.png"/onerror="alert(1)"></div>'),
++            '<div><img src="a.png"></div>'
++        )
++        self.assertEqual(run('<img/src="a.png"/onerror=x/alt="x">'), '<img/src="a.png">')
++        self.assertEqual(run('<img alt="x"onerror="y"src="a.png">'), '<img alt="x"src="a.png">')
++        self.assertEqual(run('<a @click="x" x.y=1 [z]=2 `=3 onmouseover=4>'), '<a @click="x" x.y=1 [z]=2 `=3>')
++        self.assertEqual(run("<img alt=' onerror=\"x\"'>"), "<img alt=' onerror=\"x\"'>")
++
++    def test_no_join(self):
++        """Test that removing an attribute does not join the attributes around it."""
++
++        run = self.md.postprocessors['strip-html'].run
++        self.assertEqual(run('<a b onclick="x"src=y>'), '<a b src=y>')
++        self.assertEqual(run('<a onclick="x"src=y>'), '<a src=y>')
++        self.assertEqual(run('<a b=x onclick="y"/>'), '<a b=x />')
++        self.assertEqual(run('<a b onclick="v"=z>'), '<a b/=z>')
++
++    def test_comment_join(self):
++        """Test that removing a comment does not create a tag."""
++
++        run = self.md.postprocessors['strip-html'].run
++        self.assertEqual(run('<<!-- -->img src=x onerror=x>'), '<<!-- -->img src=x onerror=x>')
++
++    def test_foreign_style(self):
++        """Test that `style` in SVG is not taken for raw text."""
++
++        run = self.md.postprocessors['strip-html'].run
++        self.assertEqual(
++            run('<svg><style><img src=x onerror=x></style></svg>'),
++            '<svg><style><img src=x></style></svg>'
++        )
++        self.assertEqual(
++            run('<noscript><style></noscript><img src=x onerror=x></style>'),
++            '<noscript><style></noscript><img src=x></style>'
++        )
++
+ class TestStripHTMLNothing(util.MdCase):
+     """Test that nothing is stripped when everything is disabled."""
+ 
+@@ -81,6 +138,12 @@ class TestStripHTMLNothing(util.MdCase):
+         }
+     }
+ 
++    def test_nothing(self):
++        """Test that nothing is stripped and nothing crashes."""
++
++        html = '<!-- c --><a onclick="x" class="y">'
++        self.assertEqual(self.md.postprocessors['strip-html'].run(html), html)
++
+ class TestStripHTMLRaw(util.MdCase):
+     """Test stripping on raw HTML, including unclosed content that Markdown would normally escape."""
+ 
+@@ -169,3 +232,10 @@ class TestStripHTMLValueless(util.MdCase):
+ 
+     extension = ['pymdownx.striphtml']
+     extension_configs = {'pymdownx.striphtml': {'strip_attributes': ['open']}}
++
++    def test_valueless(self):
++        """Test that attributes with no value are stripped."""
++
++        run = self.md.postprocessors['strip-html'].run
++        self.assertEqual(run('<details open onclick class="x">'), '<details class="x">')
++        self.assertEqual(run('<details/OPEN/>'), '<details/>')
+diff --git a/tests/test_targeted.py b/tests/test_targeted.py
+index 7f356ee..e86a24d 100644
+--- a/tests/test_targeted.py
++++ b/tests/test_targeted.py
+@@ -138,6 +138,14 @@ class TestUrlParse(unittest.TestCase):
+         self.assertEqual(is_url, False)
+         self.assertEqual(is_absolute, False)
+ 
++    def test_character_references(self):
++        """Test that character references are resolved as in an attribute value."""
++
++        self.assertEqual(util.parse_url('a&region.png')[2], 'a&region.png')
++        self.assertEqual(util.parse_url('a&copy.png')[2], 'a\u00a9.png')
++        self.assertEqual(util.parse_url('a?b&copy=2')[4], 'b&copy=2')
++        self.assertTrue(util.parse_url('magnet:?xt=1')[6])
++
+     def test_clamp(self):
+         """Test clamp."""
+ 
